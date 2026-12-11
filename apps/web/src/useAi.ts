@@ -32,6 +32,8 @@ export const lookupShape: ShapeLookup = (key) => {
 };
 
 const HISTORY = 8;
+/** The most tokens asked for when a first answer was cut off. */
+const RETRY_TOKENS = 32768;
 
 export function useAi(editor: Editor, settings: AiSettings) {
   const [messages, setMessages] = useState<AiMessage[]>([]);
@@ -84,25 +86,44 @@ export function useAi(editor: Editor, settings: AiSettings) {
       abort.current = controller;
       setBusy(true);
       try {
-        const content = await chat(
-          s,
-          [
-            { role: "system", content: systemPrompt(AI_CATALOGUE) },
-            ...history,
-            { role: "user", content: `Current page:\n${describePage(ed.page)}${selected}\n\nRequest: ${request}` },
-          ],
-          controller.signal,
-        );
-        const reply = parseAiReply(content);
+        const conversation: ChatMessage[] = [
+          { role: "system", content: systemPrompt(AI_CATALOGUE) },
+          ...history,
+          { role: "user", content: `Current page:\n${describePage(ed.page)}${selected}\n\nRequest: ${request}` },
+        ];
+        let answer = await chat(s, conversation, controller.signal);
+        let limit = s.maxTokens;
+        if (answer.truncated && limit > 0 && limit < RETRY_TOKENS) {
+          // Large pages need long answers, e.g. to tidy every shape: ask once more with room for it.
+          limit = Math.min(RETRY_TOKENS, Math.max(16384, limit * 4));
+          try {
+            answer = await chat(s, conversation, controller.signal, limit);
+          } catch (e) {
+            if (controller.signal.aborted) throw e;
+            // The endpoint may refuse a larger limit; keep the first answer.
+            limit = s.maxTokens;
+          }
+        }
+        const reply = parseAiReply(answer.text);
+        const cutOff = answer.truncated || reply.partial === true;
         // Work out the changes against the page as it is now.
         const preview = applyOperations(latest.current.editor.page, reply.operations, lookupShape);
-        const message: Omit<AiMessage, "id"> = { role: "assistant", text: reply.reply || (preview.changes.length > 0 ? "Here is what I suggest." : "(The answer was empty.)") };
+        let text = reply.reply || (preview.changes.length > 0 ? "Here is what I suggest." : "(The answer was empty.)");
+        if (cutOff) {
+          const where = limit > 0 ? ` at the ${limit.toLocaleString()} token limit` : " by the endpoint";
+          text +=
+            preview.changes.length > 0
+              ? `\n\nThe answer was cut off${where}, so these are only the changes it finished. Check them before you apply them, or ask for less at a time. You can raise Max tokens in AI settings.`
+              : `\n\nThe answer was cut off${where} before any change was complete. Ask for less at a time, or raise Max tokens in AI settings.`;
+        }
+        const message: Omit<AiMessage, "id"> = { role: "assistant", text };
         if (preview.changes.length > 0 || preview.skipped.length > 0) {
           const proposal: Proposal = {
             operations: reply.operations,
             changes: preview.changes,
             skipped: preview.skipped,
-            state: preview.changes.length === 0 ? "discarded" : s.askFirst ? "pending" : "applied",
+            // An incomplete answer always waits for Apply.
+            state: preview.changes.length === 0 ? "discarded" : s.askFirst || cutOff ? "pending" : "applied",
             commentIds: options.commentIds ?? [],
           };
           if (proposal.state === "applied") applyProposal(proposal);

@@ -126,8 +126,14 @@ async function errorText(response: Response): Promise<string> {
   return `The endpoint answered ${response.status}${detail ? `: ${detail.replace(/\s+/g, " ").slice(0, 300)}` : "."}`;
 }
 
+export interface ChatAnswer {
+  text: string;
+  /** The endpoint stopped because the answer reached the token limit. */
+  truncated: boolean;
+}
+
 /** Send a chat and return the assistant's text. */
-export async function chat(settings: AiSettings, messages: ChatMessage[], signal?: AbortSignal, maxTokens = settings.maxTokens): Promise<string> {
+export async function chat(settings: AiSettings, messages: ChatMessage[], signal?: AbortSignal, maxTokens = settings.maxTokens): Promise<ChatAnswer> {
   const send = (body: Record<string, unknown>) =>
     fetch(endpoint(settings, "/chat/completions"), { method: "POST", headers: headers(settings), body: JSON.stringify(body), signal: signal ?? null });
   const body: Record<string, unknown> = { model: settings.model.trim(), messages, temperature: settings.temperature };
@@ -159,11 +165,14 @@ export async function chat(settings: AiSettings, messages: ChatMessage[], signal
   } catch {
     throw new AiError("The endpoint's answer is not JSON. Is the base URL an OpenAI-compatible API?");
   }
-  const content = (data as { choices?: { message?: { content?: unknown } }[] }).choices?.[0]?.message?.content;
-  if (typeof content === "string") return content;
+  const choice = (data as { choices?: { message?: { content?: unknown }; finish_reason?: unknown }[] }).choices?.[0];
+  const content = choice?.message?.content;
+  const truncated = choice?.finish_reason === "length";
+  if (typeof content === "string") return { text: content, truncated };
   // Some services answer with a list of parts.
   if (Array.isArray(content)) {
-    return content.map((part: unknown) => (part && typeof part === "object" && typeof (part as { text?: unknown }).text === "string" ? (part as { text: string }).text : "")).join("");
+    const text = content.map((part: unknown) => (part && typeof part === "object" && typeof (part as { text?: unknown }).text === "string" ? (part as { text: string }).text : "")).join("");
+    return { text, truncated };
   }
   throw new AiError("The endpoint's answer has no message in it.");
 }

@@ -40,11 +40,14 @@ export type AiOperation =
   | { op: "update_node"; id: string; shape?: string; text?: string; x?: number; y?: number; w?: number; h?: number; fill?: string; stroke?: string }
   | { op: "add_edge"; id?: string; from: string; to: string; text?: string; dash?: Dash; routing?: Routing }
   | { op: "update_edge"; id: string; from?: string; to?: string; text?: string; dash?: Dash; routing?: Routing }
-  | { op: "delete"; id: string; keep_contents?: boolean };
+  | { op: "delete"; id: string; keep_contents?: boolean }
+  | { op: "move"; items: { id: string; x: number; y: number }[] };
 
 export interface AiReply {
   reply: string;
   operations: AiOperation[];
+  /** The answer was cut off; only the operations that were complete are here. */
+  partial?: boolean;
 }
 
 export interface AiChange {
@@ -53,7 +56,8 @@ export interface AiChange {
 }
 
 const MAX_TEXT = 2000;
-const MAX_OPERATIONS = 200;
+const MAX_OPERATIONS = 500;
+const MAX_MOVES = 5000;
 
 function str(value: unknown, max = MAX_TEXT): string | undefined {
   return typeof value === "string" ? value.slice(0, max) : undefined;
@@ -109,6 +113,17 @@ function readOperation(raw: unknown): AiOperation | undefined {
       return from && to ? compact({ op: "add_edge" as const, id, from, to, ...line }) : undefined;
     case "update_edge":
       return id ? compact({ op: "update_edge" as const, id, from, to, ...line }) : undefined;
+    case "move": {
+      const raw = Array.isArray(o["items"]) ? o["items"].slice(0, MAX_MOVES) : [];
+      const items = raw.flatMap((item: unknown) => {
+        const v = Array.isArray(item) ? { id: item[0], x: item[1], y: item[2] } : item && typeof item === "object" ? (item as Record<string, unknown>) : {};
+        const itemId = str(v["id"], 64);
+        const x = num(v["x"], -5000, 50000);
+        const y = num(v["y"], -5000, 50000);
+        return itemId && x !== undefined && y !== undefined ? [{ id: itemId, x, y }] : [];
+      });
+      return items.length > 0 ? { op: "move", items } : undefined;
+    }
     case "delete":
       return id ? (o["keep_contents"] === true ? { op: "delete", id, keep_contents: true } : { op: "delete", id }) : undefined;
     default:
@@ -116,13 +131,19 @@ function readOperation(raw: unknown): AiOperation | undefined {
   }
 }
 
-/** The first complete JSON object in a text, ignoring anything around it. */
-function extractJson(text: string): unknown {
-  const start = text.indexOf("{");
-  if (start < 0) return undefined;
-  let depth = 0;
+interface Scan {
+  /** Index just past the object's closing brace, when it is complete. */
+  end?: number;
+  /** For a cut-off object: where the last nested value closed, and the brackets still open there. */
+  cut?: { at: number; open: string };
+}
+
+/** Walk one JSON value starting at an opening brace, tracking strings and nesting. */
+function scanJson(text: string, start: number): Scan {
+  const stack: string[] = [];
   let inString = false;
   let escaped = false;
+  let cut: Scan["cut"];
   for (let i = start; i < text.length; i++) {
     const ch = text[i];
     if (inString) {
@@ -130,30 +151,76 @@ function extractJson(text: string): unknown {
       else if (ch === "\\") escaped = true;
       else if (ch === '"') inString = false;
     } else if (ch === '"') inString = true;
-    else if (ch === "{") depth++;
-    else if (ch === "}" && --depth === 0) {
-      try {
-        return JSON.parse(text.slice(start, i + 1));
-      } catch {
-        return undefined;
-      }
+    else if (ch === "{" || ch === "[") stack.push(ch === "{" ? "}" : "]");
+    else if (ch === "}" || ch === "]") {
+      stack.pop();
+      if (stack.length === 0) return { end: i + 1 };
+      cut = { at: i + 1, open: stack.join("") };
     }
   }
-  return undefined;
+  return cut ? { cut } : {};
+}
+
+function asObject(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
+}
+
+function tryParse(text: string): Record<string, unknown> | undefined {
+  try {
+    return asObject(JSON.parse(text));
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Find the answer object in a model's text. Models often write prose, code
+ * fences or a <think> section around it, and an answer that hit the token
+ * limit stops in the middle: then the operations that were complete are kept.
+ */
+function extractAnswer(text: string): { value: Record<string, unknown>; partial: boolean } | undefined {
+  const isAnswer = (o: Record<string, unknown> | undefined) => o !== undefined && ("operations" in o || "reply" in o);
+  let salvage: Record<string, unknown> | undefined;
+  let tries = 0;
+  for (let start = text.indexOf("{"); start >= 0 && tries < 200; start = text.indexOf("{", start + 1), tries++) {
+    const scan = scanJson(text, start);
+    if (scan.end !== undefined) {
+      const value = tryParse(text.slice(start, scan.end));
+      if (isAnswer(value)) return { value: value!, partial: false };
+      continue;
+    }
+    if (!salvage && scan.cut) {
+      // Close what was open at the last complete value, dropping the unfinished one.
+      const closers = [...scan.cut.open].reverse().join("");
+      const value = tryParse(text.slice(start, scan.cut.at) + closers);
+      if (isAnswer(value)) salvage = value;
+    }
+  }
+  return salvage ? { value: salvage, partial: true } : undefined;
+}
+
+/** Reasoning models may include their thinking in the answer. */
+function stripThinking(content: string): string {
+  return content.replace(/<think(?:ing)?>[\s\S]*?(?:<\/think(?:ing)?>|$)/gi, "").trim();
 }
 
 /**
  * Read the model's answer. A well-formed answer is a JSON object with
  * `reply` and `operations`; anything else is shown as plain text.
+ * `partial` is set when the answer was cut off and only its complete
+ * operations could be read.
  */
 export function parseAiReply(content: string): AiReply {
-  const parsed = extractJson(content);
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return { reply: content.trim().slice(0, 20000), operations: [] };
-  const o = parsed as Record<string, unknown>;
+  const text = stripThinking(content);
+  const found = extractAnswer(text);
+  if (!found) return { reply: text.slice(0, 20000), operations: [] };
+  const o = found.value;
   const list = Array.isArray(o["operations"]) ? o["operations"].slice(0, MAX_OPERATIONS) : [];
   const operations = list.map(readOperation).filter((op): op is AiOperation => op !== undefined);
-  const reply = str(o["reply"], 20000) ?? (operations.length > 0 ? "" : content.trim().slice(0, 20000));
-  return { reply, operations };
+  // Prose the model wrote before the JSON is a fair reply when the JSON has none.
+  const before = text.slice(0, text.indexOf("{")).replace(/```(?:json)?/gi, "").trim();
+  const reply = str(o["reply"], 20000) ?? (before ? before.slice(0, 20000) : operations.length > 0 ? "" : text.slice(0, 20000));
+  return found.partial ? { reply, operations, partial: true } : { reply, operations };
 }
 
 
@@ -266,6 +333,41 @@ export function applyOperations(
   const real = (id: string) => alias.get(id) ?? id;
   /** Items already removed, e.g. along with their container; deleting them again is not an error. */
   const removed = new Set<string>();
+  /** Shapes this answer positions itself; a container moving does not carry them, they go where they are told. */
+  const placed = new Set<string>();
+  for (const op of operations) {
+    if (op.op === "update_node" && (op.x !== undefined || op.y !== undefined)) placed.add(op.id);
+    if (op.op === "move") for (const item of op.items) placed.add(item.id);
+  }
+  /**
+   * Put a changed node in place of the old one. A container carries what is
+   * inside it, and loose connector ends on the moved shapes follow them.
+   * Returns how many shapes were carried along.
+   */
+  const place = (node: DiagramNode, next: DiagramNode): number => {
+    const dx = next.x - node.x;
+    const dy = next.y - node.y;
+    const current: DiagramPage = { ...page, nodes, edges };
+    const carried = new Set<string>();
+    if (dx !== 0 || dy !== 0) {
+      const inside = contentsOf(current, node.id);
+      const own = new Set<string>();
+      for (const id of inside) if (placed.has(id)) for (const sub of [id, ...contentsOf(current, id)]) own.add(sub);
+      for (const id of inside) if (!own.has(id)) carried.add(id);
+      const shift = (end: EdgeEnd): EdgeEnd => {
+        if ("node" in end) return end;
+        const owner = endNode(current, end);
+        return owner && (owner === node.id || carried.has(owner)) ? { x: end.x + dx, y: end.y + dy } : end;
+      };
+      edges = edges.map((e) => {
+        const from = shift(e.from);
+        const to = shift(e.to);
+        return from === e.from && to === e.to ? e : { ...e, from, to };
+      });
+    }
+    nodes = nodes.map((n) => (n.id === node.id ? next : carried.has(n.id) ? { ...n, x: n.x + dx, y: n.y + dy } : n));
+    return carried.size;
+  };
   const findNode = (id: string) => nodes.find((n) => n.id === real(id));
   const label = (node: DiagramNode) => `${node.name} ${quote(node.text)}`;
 
@@ -344,26 +446,26 @@ export function applyOperations(
           if (op.stroke && op.stroke !== node.style.stroke) (next.style.stroke = op.stroke), what.push("line colour");
         }
         if (what.length === 0) break;
-        // A container carries what is inside it, and the loose connector ends on those shapes.
-        const dx = next.x - node.x;
-        const dy = next.y - node.y;
-        const carried = new Set(moved ? contentsOf({ ...page, nodes, edges }, node.id) : []);
-        if (carried.size > 0) {
-          const current: DiagramPage = { ...page, nodes, edges };
-          const shift = (end: EdgeEnd): EdgeEnd => {
-            if ("node" in end) return end;
-            const owner = endNode(current, end);
-            return owner && (owner === node.id || carried.has(owner)) ? { x: end.x + dx, y: end.y + dy } : end;
-          };
-          edges = edges.map((e) => {
-            const from = shift(e.from);
-            const to = shift(e.to);
-            return from === e.from && to === e.to ? e : { ...e, from, to };
-          });
-          what.push(`with the ${carried.size} shape${carried.size === 1 ? "" : "s"} inside`);
-        }
-        nodes = nodes.map((n) => (n.id === node.id ? next : carried.has(n.id) ? { ...n, x: n.x + dx, y: n.y + dy } : n));
+        const carried = place(node, next);
+        if (carried > 0) what.push(`with the ${carried} shape${carried === 1 ? "" : "s"} inside`);
         changes.push({ kind: "change", text: `Change ${label(node)}: ${what.join(", ")}` });
+        break;
+      }
+      case "move": {
+        let count = 0;
+        for (const item of op.items) {
+          const node = findNode(item.id);
+          if (!node) {
+            if (!removed.has(real(item.id))) skipped.push(`No shape with id ${item.id}.`);
+            continue;
+          }
+          const x = Math.round(item.x);
+          const y = Math.round(item.y);
+          if (x === node.x && y === node.y) continue;
+          place(node, { ...node, x, y });
+          count++;
+        }
+        if (count > 0) changes.push({ kind: "change", text: `Move ${count} shape${count === 1 ? "" : "s"}` });
         break;
       }
       case "add_edge": {
@@ -483,8 +585,9 @@ export function systemPrompt(catalogue: string): string {
     "You are the diagram assistant inside OpenVisio, a diagram editor. You help with flowcharts and network diagrams.",
     "With every request you get the current page as JSON: nodes (shapes) and edges (connectors). Positions are in pixels, x to the right and y down, measured to the top-left corner of a shape. The grid is 24 pixels.",
     "",
-    "Always answer with one JSON object and nothing else:",
+    "Always answer with one JSON object and nothing else: no text before or after it, no code fence.",
     '{"reply": "<short answer for the person, plain text>", "operations": [ ... ]}',
+    "Put the reply first and keep it to a few sentences. Answers have a length limit, so keep operations compact: list only what changes, and only the fields that change.",
     "",
     "Leave operations empty when the person only asks a question or wants a review. Otherwise list the changes:",
     '- {"op":"add_node","id":"new1","shape":"<shape key>","text":"...","x":240,"y":120}  (optional: w, h, fill, stroke as #rrggbb)',
@@ -492,11 +595,13 @@ export function systemPrompt(catalogue: string): string {
     '- {"op":"add_edge","from":"<node id>","to":"<node id>","text":"...","dash":"solid|dashed|dotted","routing":"orthogonal|straight"}',
     '- {"op":"update_edge","id":"<edge id>", ...any of: from, to, text, dash, routing}',
     '- {"op":"delete","id":"<node or edge id>"}  (optional: "keep_contents": true)',
+    '- {"op":"move","items":[["<node id>",x,y],["<node id>",x,y], ...]}  (new top-left corners; use this one operation to reposition many shapes, e.g. to tidy a layout)',
     "",
     "How the page fits together:",
     '- A node with "contains" is a container (a zone, frame, group box, swimlane, rack, site...). The listed nodes sit inside it; each of them has "inside" naming its container. Containers can be nested.',
     "- Deleting a node also deletes every node inside it, at any depth, and every connector attached to any of them. You do not need to list those. Only to remove the frame and keep what is in it, add \"keep_contents\": true.",
-    "- Moving a container (changing x or y) moves everything inside it by the same amount. Do not move the contents yourself as well.",
+    "- Moving a container moves everything inside it by the same amount, unless you also give those shapes their own new position in the same answer.",
+    "- Loose connector ends follow the shapes they touch when those move.",
     "- Edges list the ids of the nodes they connect.",
     "",
     "Before answering, work out what the person means for the diagram as a whole, not only the one item named:",
