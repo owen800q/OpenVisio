@@ -43,6 +43,18 @@ export const BUILT_IN: ShapeDef[] = [
   { key: "basic-triangle", name: "Triangle", category: "Basic", type: "triangle", w: 120, h: 96 },
   { key: "basic-hexagon", name: "Hexagon", category: "Basic", type: "hexagon", w: 144, h: 96 },
   { key: "basic-text", name: "Text", category: "Basic", type: "text", w: 144, h: 36, text: "Text", style: NO_BODY, keywords: "label" },
+  {
+    key: "basic-container",
+    name: "Container",
+    category: "Basic",
+    type: "rounded",
+    w: 384,
+    h: 264,
+    text: "Container",
+    // Light, with the title at the top, so what is inside stays readable.
+    style: { fill: "#f6f8fa", stroke: "#8b96a3", dash: "dashed", verticalAlign: "top", bold: true },
+    keywords: "zone group frame boundary swimlane lane area region subnet vlan site",
+  },
   ...NETWORK_ICONS.map(
     (icon): ShapeDef => ({
       key: `icon-${icon.id}`,
@@ -92,10 +104,31 @@ const AI_KEYS = new Map<string, ShapeDef>(
   ]),
 );
 
-/** Find a shape by the name the AI agent gave it; a little forgiving about spelling. */
+/** Words models use for shapes that the library names differently. */
+const SYNONYMS: Record<string, string> = {
+  start: "start-end", end: "start-end", stop: "start-end", begin: "start-end", terminal: "start-end", oval: "ellipse", circle: "ellipse",
+  rect: "rectangle", box: "rectangle", square: "rectangle", step: "process", action: "process", task: "process", activity: "process",
+  condition: "decision", choice: "decision", diamond: "decision", question: "decision", db: "data-store", database: "data-store", storage: "data-store",
+  io: "data", input: "data", output: "data", report: "document", note: "text", title: "text", caption: "text",
+  group: "container", zone: "container", frame: "container", swimlane: "container", lane: "container", boundary: "container",
+};
+
+/** Find a shape by the name the AI agent gave it; forgiving about spelling, prefixes and other tools' names. */
 export function findAiShape(name: string): ShapeDef | undefined {
   const slug = name.toLowerCase().trim().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
-  return AI_KEYS.get(slug) ?? AI_KEYS.get(slug.replace(/^(icon|flow|basic)-/, "")) ?? BUILT_IN.find((d) => d.name.toLowerCase() === name.toLowerCase().trim());
+  if (!slug) return undefined;
+  const bare = slug.replace(/^(icon|flow|flowchart|basic|shape)-/, "");
+  const direct = AI_KEYS.get(slug) ?? AI_KEYS.get(bare) ?? BUILT_IN.find((d) => d.key === slug || d.name.toLowerCase() === name.toLowerCase().trim());
+  if (direct) return direct;
+  const synonym = SYNONYMS[bare] ?? SYNONYMS[bare.replace(/s$/, "")];
+  if (synonym && AI_KEYS.has(synonym)) return AI_KEYS.get(synonym);
+  // The library's own search words, then its geometry names, e.g. "cylinder" or "parallelogram".
+  const words = bare.split("-");
+  return (
+    BUILT_IN.find((d) => d.keywords?.toLowerCase().split(/\s+/).includes(bare)) ??
+    BUILT_IN.find((d) => d.type === bare && d.type !== "image") ??
+    (words.length > 1 ? BUILT_IN.find((d) => d.type === "image" && words.every((w) => `${d.key} ${d.name} ${d.keywords ?? ""}`.toLowerCase().includes(w))) : undefined)
+  );
 }
 
 /** The shape list given to the AI agent, grouped by category. */

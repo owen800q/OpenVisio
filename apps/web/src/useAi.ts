@@ -1,6 +1,6 @@
 /** The conversation with the AI agent and the changes it proposes. */
 import { useCallback, useRef, useState } from "react";
-import { applyOperations, describePage, parseAiReply, reviewRequest, systemPrompt, type AiChange, type AiOperation, type AiReply, type DiagramPage, type ShapeLookup } from "@openvisio/core";
+import { applyOperations, describePage, parseAiReply, repairRequest, reviewRequest, systemPrompt, type AiChange, type AiOperation, type AiReply, type DiagramPage, type ShapeLookup } from "@openvisio/core";
 import { AiError, chat, type AiSettings, type ChatMessage } from "./ai.js";
 import { AI_CATALOGUE, findAiShape } from "./shapes.js";
 import type { Editor } from "./store.js";
@@ -71,7 +71,17 @@ function historyText(m: AiMessage): string {
         budget -= items.length;
         return [{ op: "move", items: items.map((i) => [i.id, Math.round(i.x), Math.round(i.y)]) }];
       });
-  return JSON.stringify({ reply: m.reply ?? m.text, operations });
+  // Say what became of the answer, so the model does not take changes that were never made as done.
+  const outcome = !p
+    ? ""
+    : p.state === "applied"
+      ? " [Applied to the page.]"
+      : p.state === "pending"
+        ? " [Not applied yet: the person has not pressed Apply.]"
+        : p.changes.length === 0
+          ? " [Nothing in it could be applied.]"
+          : " [Not applied: the person discarded it.]";
+  return JSON.stringify({ reply: `${m.reply ?? m.text}${outcome}`, operations });
 }
 
 /**
@@ -126,7 +136,7 @@ export function useAi(editor: Editor, settings: AiSettings) {
   latest.current = { editor, settings, messages };
 
   /** Apply a proposal to its page; returns the page before and after, or nothing if the page is gone. */
-  const applyProposal = useCallback((proposal: Proposal): { before: DiagramPage; after: DiagramPage; changes: AiChange[] } | undefined => {
+  const applyProposal = useCallback((proposal: Proposal): { before: DiagramPage; after: DiagramPage; changes: AiChange[]; skipped: string[] } | undefined => {
     const resolved = new Set(proposal.commentIds);
     const before = latest.current.editor.diagram.pages.find((p) => p.id === proposal.pageId);
     if (!before) return undefined;
@@ -137,7 +147,7 @@ export function useAi(editor: Editor, settings: AiSettings) {
     }
     if (after !== before) latest.current.editor.changeDiagram((diagram) => ({ ...diagram, pages: diagram.pages.map((p) => (p.id === proposal.pageId ? after : p)) }));
     latest.current.editor.select([]);
-    return { before, after, changes: result.changes };
+    return { before, after, changes: result.changes, skipped: result.skipped };
   }, []);
 
   const [checking, setChecking] = useState(false);
@@ -145,7 +155,7 @@ export function useAi(editor: Editor, settings: AiSettings) {
    * After changes are applied, ask the model to review the result against the
    * request, with automatic layout checks, and offer any fixes it suggests.
    */
-  const check = async (request: string, result: { before: DiagramPage; after: DiagramPage; changes: AiChange[] }) => {
+  const check = async (request: string, result: { before: DiagramPage; after: DiagramPage; changes: AiChange[]; skipped: string[] }) => {
     const s = latest.current.settings;
     if (!s.selfCheck || abort.current || result.changes.length === 0) return;
     const push = (message: Omit<AiMessage, "id">) => setMessages((list) => [...list, { ...message, id: ++counter.current }]);
@@ -154,7 +164,7 @@ export function useAi(editor: Editor, settings: AiSettings) {
     setBusy(true);
     setChecking(true);
     try {
-      const review = reviewRequest(request, result.changes, result.before, result.after);
+      const review = reviewRequest(request, result.changes, result.before, result.after, result.skipped);
       const picture = s.checkWithPicture ? await pagePicture(result.after) : undefined;
       const conversation = (withPicture: boolean): ChatMessage[] => [
         { role: "system", content: systemPrompt(AI_CATALOGUE) },
@@ -242,12 +252,35 @@ export function useAi(editor: Editor, settings: AiSettings) {
         ];
         const pageId = ed.page.id;
         const wantsChanges = !/Do not change anything/.test(request);
-        const { reply, cutOff, limit } = await ask(s, conversation, controller.signal, wantsChanges);
+        let { reply, cutOff, limit } = await ask(s, conversation, controller.signal, wantsChanges);
         // Work out the changes against the page as it is now.
-        const current = latest.current.editor.diagram.pages.find((p) => p.id === pageId);
-        if (!current) throw new AiError("The page this request was about is gone, so the answer was not used.");
-        const preview = applyOperations(current, reply.operations, lookupShape);
+        const pageNow = () => {
+          const page = latest.current.editor.diagram.pages.find((p) => p.id === pageId);
+          if (!page) throw new AiError("The page this request was about is gone, so the answer was not used.");
+          return page;
+        };
+        let preview = applyOperations(pageNow(), reply.operations, lookupShape);
+        const problems = (r: AiReply, p: typeof preview) => [...(r.rejected ?? []), ...p.skipped];
+        let repaired = 0;
+        const first = problems(reply, preview);
+        if (s.autoRepair !== false && first.length > 0 && !cutOff && !reply.prose && wantsChanges) {
+          // Tell the model exactly what could not be used, once, and take its corrected answer if it is better.
+          try {
+            const answered = JSON.stringify({ reply: reply.reply, operations: reply.operations });
+            const again = await ask(s, [...conversation, { role: "assistant", content: answered }, { role: "user", content: repairRequest(first) }], controller.signal, true);
+            const next = applyOperations(pageNow(), again.reply.operations, lookupShape);
+            if (!again.reply.prose && !again.cutOff && next.changes.length > 0 && problems(again.reply, next).length < first.length) {
+              repaired = first.length - problems(again.reply, next).length;
+              ({ reply, cutOff, limit } = again);
+              preview = next;
+            }
+          } catch (e) {
+            if (controller.signal.aborted) throw e;
+            // The first answer still stands.
+          }
+        }
         let text = reply.reply || (preview.changes.length > 0 ? "Here is what I suggest." : "(The answer was empty.)");
+        if (repaired > 0) text += `\n\n(The agent's first answer had ${repaired === 1 ? "a change" : `${repaired} changes`} that could not be used; it corrected ${repaired === 1 ? "it" : "them"}.)`;
         if (reply.prose && wantsChanges) text += "\n\nNothing on the page was changed: the agent answered in words only, without a list of changes. Try asking again, more specifically.";
         if (cutOff) {
           const where = limit > 0 ? ` at the ${limit.toLocaleString()} token limit` : " by the endpoint";
@@ -257,11 +290,12 @@ export function useAi(editor: Editor, settings: AiSettings) {
               : `\n\nThe answer was cut off${where} before any change was complete. Ask for less at a time, or raise Max tokens in AI settings.`;
         }
         const message: Omit<AiMessage, "id"> = { role: "assistant", text, reply: reply.reply };
-        if (preview.changes.length > 0 || preview.skipped.length > 0) {
+        const notUsed = problems(reply, preview);
+        if (preview.changes.length > 0 || notUsed.length > 0) {
           const proposal: Proposal = {
             operations: reply.operations,
             changes: preview.changes,
-            skipped: preview.skipped,
+            skipped: notUsed,
             // An incomplete answer always waits for Apply.
             state: preview.changes.length === 0 ? "discarded" : s.askFirst || cutOff ? "pending" : "applied",
             commentIds: options.commentIds ?? [],

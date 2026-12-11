@@ -108,6 +108,14 @@ export function AiSettingsDialog({ settings, server, onSave, onClose }: AiSettin
             Ask before applying changes
           </label>
           <label className="chk">
+            <input type="checkbox" checked={draft.jsonMode} onChange={(e) => set({ jsonMode: e.target.checked })} />
+            Ask the endpoint for JSON output (used only where the endpoint supports it)
+          </label>
+          <label className="chk">
+            <input type="checkbox" checked={draft.autoRepair} onChange={(e) => set({ autoRepair: e.target.checked })} />
+            When some proposed changes cannot be used, ask the agent once to correct them (one more request then)
+          </label>
+          <label className="chk">
             <input type="checkbox" checked={draft.selfCheck} onChange={(e) => set({ selfCheck: e.target.checked })} />
             Check the result after changes are applied, and suggest fixes (one more request each time)
           </label>

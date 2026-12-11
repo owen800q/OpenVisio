@@ -11,6 +11,7 @@ import {
   newLayoutIssues,
   openVsdx,
   parseAiReply,
+  repairRequest,
   removeItems,
   reviewRequest,
   writeVsdx,
@@ -352,5 +353,244 @@ describe("large pages", () => {
     expect(changes).toEqual([{ kind: "change", text: "Move 820 shapes" }]);
     // This took about 12 seconds before containment was worked out once per batch.
     expect(performance.now() - start).toBeLessThan(2000);
+  });
+});
+
+describe("reading answers from less careful models", () => {
+  it("reports operations it cannot use, with the reason", () => {
+    const r = parseAiReply(JSON.stringify({ reply: "ok", operations: [{ op: "add_node" }, { op: "teleport", id: "a" }, { op: "update_node", id: "a", text: "x" }] }));
+    expect(r.operations).toEqual([{ op: "update_node", id: "a", text: "x" }]);
+    expect(r.rejected).toHaveLength(2);
+    expect(r.rejected![0]).toContain('add_node needs "shape"');
+    expect(r.rejected![1]).toContain('there is no operation "teleport"');
+  });
+
+  it("accepts other tools' names for operations, fields and colours", () => {
+    const r = parseAiReply(
+      JSON.stringify({
+        operations: [
+          { action: "connect", source: "a", target: "b", label: "yes", color: "red" },
+          { op: "add_shape", type: "process", label: "Pay", fill: "#fff" },
+          { op: "update_node", id: "a", fill: "light blue" },
+        ],
+      }),
+    );
+    expect(r.rejected).toBeUndefined();
+    expect(r.operations).toEqual([
+      { op: "add_edge", from: "a", to: "b", text: "yes", stroke: "#ff0000" },
+      { op: "add_node", shape: "process", text: "Pay", fill: "#ffffff" },
+      { op: "update_node", id: "a", fill: "#add8e6" },
+    ]);
+  });
+
+  it("reads JSON with comments and trailing commas", () => {
+    const r = parseAiReply('{"reply": "Done", // the answer\n "operations": [{"op": "delete", "id": "a",},],}');
+    expect(r.prose).toBeUndefined();
+    expect(r.operations).toEqual([{ op: "delete", id: "a" }]);
+  });
+
+  it("takes the final answer after a draft, and skips an echoed page", () => {
+    const page = JSON.stringify({ page: { name: "P" }, nodes: [{ id: "a" }] });
+    const draft = JSON.stringify({ reply: "Draft", operations: [{ op: "delete", id: "a" }] });
+    const final = JSON.stringify({ reply: "Final", operations: [{ op: "delete", id: "b" }] });
+    const r = parseAiReply(`The page was ${page}. First try: ${draft} On second thought: ${final}`);
+    expect(r.reply).toBe("Final");
+    expect(r.operations).toEqual([{ op: "delete", id: "b" }]);
+  });
+
+  it("drops thinking that has no opening tag, reads a wrapped answer and a bare list", () => {
+    expect(parseAiReply('so {maybe} delete it</think>{"answer": {"reply": "Gone", "operations": [{"op":"delete","id":"a"}]}}').reply).toBe("Gone");
+    expect(parseAiReply('Here: [{"op":"delete","id":"a"}]').operations).toEqual([{ op: "delete", id: "a" }]);
+  });
+
+  it("uses the prose before the answer, not before the first brace, as the reply", () => {
+    expect(parseAiReply('Moving {A} away.\n{"operations":[{"op":"delete","id":"a"}]}').reply).toBe("Moving {A} away.");
+  });
+});
+
+describe("what the model is shown", () => {
+  it("includes colours, text style and connector look that differ from the defaults", () => {
+    const p = page();
+    p.nodes[0]!.style = { ...DEFAULT_STYLE, fill: "#dbe9f7", stroke: "#177dcc", bold: true, fontSize: 18 };
+    p.edges[0] = { ...p.edges[0]!, endArrow: false, stroke: "#ff0000", routing: "straight" };
+    const d = JSON.parse(describePage(p));
+    expect(d.nodes[0]).toMatchObject({ fill: "#dbe9f7", stroke: "#177dcc", bold: true, font_size: 18 });
+    expect(d.nodes[1].fill).toBeUndefined();
+    expect(d.edges[0]).toMatchObject({ arrows: "none", stroke: "#ff0000", routing: "straight" });
+  });
+
+  it("asks for corrections with the exact problems", () => {
+    const text = repairRequest(["No shape with id zzz.", "Unknown shape “reactor”."]);
+    expect(text).toContain("- No shape with id zzz.");
+    expect(text).toContain("complete corrected JSON");
+  });
+});
+
+/** Boxes of two nodes overlap. */
+const overlaps = (p: DiagramPage, a: string, b: string) => {
+  const n = p.nodes.find((x) => x.id === a)!;
+  const m = p.nodes.find((x) => x.id === b)!;
+  return n.x < m.x + m.w && m.x < n.x + n.w && n.y < m.y + m.h && m.y < n.y + n.h;
+};
+const others = (p: DiagramPage, id: string) => p.nodes.filter((n) => n.id !== id).map((n) => n.id);
+const container: AiShape = { type: "rounded", name: "Container", w: 384, h: 264, text: "Container", style: { fill: "#f6f8fa", verticalAlign: "top" } };
+const lookupAll = (key: string) => (key === "container" ? container : shapes[key]);
+
+describe("placing new shapes without coordinates", () => {
+  it("puts a shape next to another, and a second one beside the first instead of on it", () => {
+    const { page: next } = applyOperations(
+      page(),
+      [
+        { op: "add_node", id: "n1", shape: "process", text: "Ship", near: "b", side: "below" },
+        { op: "add_node", id: "n2", shape: "process", text: "Refund", near: "b", side: "below" },
+      ],
+      lookup,
+    );
+    const ship = next.nodes.find((n) => n.text === "Ship")!;
+    const refund = next.nodes.find((n) => n.text === "Refund")!;
+    // Straight under "Pack", 48 px apart, centred on it.
+    expect(ship).toMatchObject({ x: 96, y: 264 + 72 + 48 });
+    expect(refund.y).toBe(ship.y);
+    expect(refund.x).toBeGreaterThanOrEqual(ship.x + ship.w + 48);
+    for (const n of next.nodes) for (const id of others(next, n.id)) expect(overlaps(next, n.id, id)).toBe(false);
+  });
+
+  it("places a shape next to the shape a later connector joins it to", () => {
+    const p = page();
+    p.nodes.push({ id: "far", type: "rect", name: "Process", x: 600, y: 600, w: 144, h: 72, angle: 0, text: "Elsewhere", style: { ...DEFAULT_STYLE } });
+    const { page: next } = applyOperations(p, [{ op: "add_node", id: "n1", shape: "process", text: "Ship" }, { op: "add_edge", from: "b", to: "n1" }], lookup);
+    expect(next.nodes.find((n) => n.text === "Ship")).toMatchObject({ x: 96, y: 384 });
+  });
+
+  it("places a shape inside a container, growing it when there is no room", () => {
+    const p = page();
+    p.nodes.unshift({ id: "zone", type: "rect", name: "Process", x: 48, y: 48, w: 240, h: 312, angle: 0, text: "Warehouse", style: { ...DEFAULT_STYLE } });
+    const { page: next, changes } = applyOperations(p, [{ op: "add_node", shape: "process", text: "Label", inside: "zone" }], lookup);
+    const zone = next.nodes.find((n) => n.id === "zone")!;
+    const added = next.nodes.find((n) => n.text === "Label")!;
+    expect(added.x).toBeGreaterThanOrEqual(zone.x);
+    expect(added.y + added.h).toBeLessThanOrEqual(zone.y + zone.h);
+    expect(zone.h).toBeGreaterThan(312);
+    expect(changes[0]!.text).toContain("growing Process “Warehouse” to make room");
+    expect(JSON.parse(describePage(next)).nodes.find((n: { text: string }) => n.text === "Label").inside).toBe("zone");
+  });
+
+  it("puts a new container behind the shapes it holds", () => {
+    const { page: next } = applyOperations(page(), [{ op: "add_node", shape: "container", text: "Fulfilment", x: 72, y: 48, w: 192, h: 312 }], lookupAll);
+    expect(next.nodes.map((n) => n.text)).toEqual(["Fulfilment", "Check stock", "Pack"]);
+  });
+});
+
+describe("structural edits", () => {
+  it("inserts a step between two steps, rewiring the connector and making room", () => {
+    const p = page();
+    p.edges[0]!.text = "in stock";
+    p.nodes.push({ id: "c", type: "rect", name: "Process", x: 96, y: 432, w: 144, h: 72, angle: 0, text: "Ship", style: { ...DEFAULT_STYLE } });
+    p.edges.push({ ...DEFAULT_EDGE, id: "e2", from: { node: "b" }, to: { node: "c" } });
+    const { page: next, changes, skipped } = applyOperations(p, [{ op: "insert", from: "a", to: "b", shape: "process", text: "Reserve" }], lookup);
+    expect(skipped).toEqual([]);
+    const reserve = next.nodes.find((n) => n.text === "Reserve")!;
+    const at = (id: string) => next.nodes.find((n) => n.id === id)!;
+    // Room was made: Pack and Ship moved down by the same amount, the new step sits centred between.
+    expect(at("b").y - 264).toBe(at("c").y - 432);
+    expect(at("b").y).toBeGreaterThanOrEqual(reserve.y + reserve.h + 48);
+    expect(reserve.y).toBeGreaterThanOrEqual(at("a").y + at("a").h + 48);
+    expect(reserve.x).toBe(96);
+    // The old connector now ends on the new step and keeps its label; a new one carries on.
+    expect(next.edges.find((e) => e.id === "e1")).toMatchObject({ from: { node: "a" }, to: { node: reserve.id }, text: "in stock" });
+    expect(next.edges.some((e) => e.id !== "e1" && "node" in e.from && e.from.node === reserve.id && "node" in e.to && e.to.node === "b" && e.text === "")).toBe(true);
+    expect(changes[0]!.text).toContain("moving 2 shapes down to make room");
+  });
+
+  it("does not add a connector that is already there", () => {
+    const { changes, skipped } = applyOperations(page(), [{ op: "add_edge", from: "a", to: "b" }], lookup);
+    expect(changes).toEqual([]);
+    expect(skipped[0]).toContain("already connected");
+  });
+
+  it("finds a connector by its label", () => {
+    const p = page();
+    p.edges[0]!.text = "next";
+    const { page: next } = applyOperations(p, [{ op: "update_edge", id: "next", arrows: "none", dash: "dashed" }], lookup);
+    expect(next.edges[0]).toMatchObject({ endArrow: false, startArrow: false, dash: "dashed" });
+  });
+});
+
+describe("automatic layout", () => {
+  /** A chain a → b → c → d with the shapes scattered about. */
+  function scattered(): DiagramPage {
+    const p = createDiagram().pages[0]!;
+    const box = (id: string, x: number, y: number) => ({ id, type: "rect", name: "Process", x, y, w: 144, h: 72, angle: 0, text: id.toUpperCase(), style: { ...DEFAULT_STYLE } });
+    p.nodes.push(box("c", 500, 90), box("a", 96, 96), box("d", 130, 420), box("b", 700, 300));
+    p.edges.push(
+      { ...DEFAULT_EDGE, id: "e1", from: { node: "a" }, to: { node: "b" } },
+      { ...DEFAULT_EDGE, id: "e2", from: { node: "b" }, to: { node: "c" } },
+      { ...DEFAULT_EDGE, id: "e3", from: { node: "c" }, to: { node: "d" } },
+    );
+    return p;
+  }
+
+  it("lays a chain out as one straight column in flow order", () => {
+    const { page: next, changes } = applyOperations(scattered(), [{ op: "layout", direction: "down" }], lookup);
+    const at = (id: string) => next.nodes.find((n) => n.id === id)!;
+    expect(new Set(["a", "b", "c", "d"].map((id) => at(id).x)).size).toBe(1);
+    expect(at("a").y).toBeLessThan(at("b").y);
+    expect(at("b").y).toBeLessThan(at("c").y);
+    expect(at("c").y).toBeLessThan(at("d").y);
+    expect(at("b").y - (at("a").y + 72)).toBeGreaterThanOrEqual(48);
+    expect(changes[0]!.text).toContain("top to bottom");
+  });
+
+  it("lays out left to right, and puts branches side by side", () => {
+    const p = scattered();
+    p.edges.push({ ...DEFAULT_EDGE, id: "e4", from: { node: "b" }, to: { node: "d" } });
+    const { page: next } = applyOperations(p, [{ op: "layout", direction: "right" }], lookup);
+    const at = (id: string) => next.nodes.find((n) => n.id === id)!;
+    expect(at("a").x).toBeLessThan(at("b").x);
+    expect(at("b").x).toBeLessThan(at("c").x);
+    // d comes after c, the longest way to it.
+    expect(at("c").x).toBeLessThan(at("d").x);
+    for (const n of next.nodes) for (const id of others(next, n.id)) expect(overlaps(next, n.id, id)).toBe(false);
+  });
+
+  it("moves containers with their contents and lays out only the shapes given", () => {
+    const p = scattered();
+    const { page: next } = applyOperations(p, [{ op: "layout", ids: ["a", "b"], direction: "down" }], lookup);
+    const at = (id: string) => next.nodes.find((n) => n.id === id)!;
+    expect(at("a").x).toBe(at("b").x);
+    expect(at("c")).toMatchObject({ x: 500, y: 90 });
+  });
+
+  it("spreads shapes that do not fit when distributing, instead of overlapping them", () => {
+    const p = page();
+    p.nodes.push({ id: "c", type: "rect", name: "Process", x: 96, y: 300, w: 144, h: 72, angle: 0, text: "Ship", style: { ...DEFAULT_STYLE } });
+    const { page: next } = applyOperations(p, [{ op: "distribute", ids: ["a", "b", "c"], axis: "vertical" }], lookup);
+    for (const n of next.nodes) for (const id of others(next, n.id)) expect(overlaps(next, n.id, id)).toBe(false);
+  });
+});
+
+describe("changing how shapes look", () => {
+  it("sizes a shape changed into an icon from the catalogue, keeping its centre, and back again visibly", () => {
+    const { page: next } = applyOperations(page(), [{ op: "update_node", id: "a", shape: "router" }], lookup);
+    expect(next.nodes[0]).toMatchObject({ type: "image", w: 64, h: 64, x: 96 + 40, y: 96 + 4 });
+    const { page: back } = applyOperations(next, [{ op: "update_node", id: "a", shape: "process" }], lookup);
+    expect(back.nodes[0]).toMatchObject({ type: "rect", w: 144, h: 72 });
+    expect(back.nodes[0]!.style.fill).toBe("#dbe9f7");
+    expect(back.nodes[0]!.style.stroke).not.toBe("none");
+  });
+
+  it("sets text style, rotation, stacking order and connector arrows", () => {
+    const { page: next, changes } = applyOperations(
+      page(),
+      [
+        { op: "update_node", id: "b", bold: true, font_size: 20, text_color: "#ff0000", angle: 90, order: "back" },
+        { op: "add_edge", from: "b", to: "a", arrows: "none", line_width: 3 },
+      ],
+      lookup,
+    );
+    expect(next.nodes[0]).toMatchObject({ id: "b", angle: 90 });
+    expect(next.nodes[0]!.style).toMatchObject({ bold: true, fontSize: 20, textColor: "#ff0000" });
+    expect(next.edges[1]).toMatchObject({ endArrow: false, startArrow: false, strokeWidth: 3 });
+    expect(changes[0]!.text).toContain("sent to the back");
   });
 });
