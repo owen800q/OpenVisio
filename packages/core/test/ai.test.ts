@@ -171,3 +171,77 @@ describe("comments", () => {
     expect(back.comments![1]).toMatchObject({ n: 2, kind: "note", x: 300, y: 200 });
   });
 });
+
+describe("containers", () => {
+  /** A zone holding two shapes joined to each other, with a loose connector from outside and a glued one. */
+  function zoned(): DiagramPage {
+    const p = createDiagram().pages[0]!;
+    const box = (id: string, x: number, y: number, w: number, h: number, text: string) => ({
+      id, type: "rect", name: "Process", x, y, w, h, angle: 0, text, style: { ...DEFAULT_STYLE },
+    });
+    p.nodes.push(
+      box("zone", 48, 48, 480, 312, "DMZ"),
+      box("web", 96, 120, 144, 72, "Web"),
+      box("mail", 312, 120, 144, 72, "Mail"),
+      box("lan", 720, 120, 144, 72, "LAN"),
+      box("pc", 720, 312, 144, 72, "PC"),
+    );
+    p.edges.push(
+      { ...DEFAULT_EDGE, id: "e1", from: { node: "web" }, to: { node: "mail" } },
+      // Loose ends, as in many imported drawings: from the LAN to the zone's right edge.
+      { ...DEFAULT_EDGE, id: "e2", from: { x: 720, y: 156 }, to: { x: 528, y: 156 } },
+      { ...DEFAULT_EDGE, id: "e3", from: { node: "lan" }, to: { node: "zone" } },
+      { ...DEFAULT_EDGE, id: "e4", from: { node: "lan" }, to: { node: "pc" } },
+    );
+    return p;
+  }
+
+  it("tells the model what is inside what, and which shapes loose connectors touch", () => {
+    const d = JSON.parse(describePage(zoned()));
+    expect(d.nodes[0]).toMatchObject({ id: "zone", contains: ["web", "mail"] });
+    expect(d.nodes[1]).toMatchObject({ id: "web", inside: "zone" });
+    expect(d.nodes[3].inside).toBeUndefined();
+    expect(d.edges[1]).toMatchObject({ id: "e2", from: "lan", to: "zone" });
+  });
+
+  it("deletes a container with what is inside it and every connector attached", () => {
+    const { page: next, changes, skipped } = applyOperations(
+      zoned(),
+      [{ op: "delete", id: "zone" }, { op: "delete", id: "web" }, { op: "delete", id: "e1" }],
+      lookup,
+    );
+    expect(next.nodes.map((n) => n.id)).toEqual(["lan", "pc"]);
+    expect(next.edges.map((e) => e.id)).toEqual(["e4"]);
+    // Items already removed with their container are not reported as failures.
+    expect(skipped).toEqual([]);
+    expect(changes).toEqual([{ kind: "delete", text: "Delete Process “DMZ”, with 2 shapes inside and 3 connectors" }]);
+  });
+
+  it("can remove only the frame", () => {
+    const { page: next } = applyOperations(zoned(), [{ op: "delete", id: "zone", keep_contents: true }], lookup);
+    expect(next.nodes.map((n) => n.id)).toEqual(["web", "mail", "lan", "pc"]);
+    expect(next.edges.map((e) => e.id)).toEqual(["e1", "e4"]);
+    expect(parseAiReply('{"operations":[{"op":"delete","id":"zone","keep_contents":true}]}').operations).toEqual([
+      { op: "delete", id: "zone", keep_contents: true },
+    ]);
+  });
+
+  it("moves what is inside a container along with it", () => {
+    const { page: next, changes } = applyOperations(zoned(), [{ op: "update_node", id: "zone", x: 96, y: 96 }], lookup);
+    expect(next.nodes.find((n) => n.id === "web")).toMatchObject({ x: 144, y: 168 });
+    expect(next.nodes.find((n) => n.id === "lan")).toMatchObject({ x: 720, y: 120 });
+    // The loose end on the zone moves; the end on the LAN stays.
+    expect(next.edges.find((e) => e.id === "e2")).toMatchObject({ from: { x: 720, y: 156 }, to: { x: 576, y: 204 } });
+    expect(changes[0]!.text).toContain("with the 2 shapes inside");
+  });
+
+  it("names the container in comments", () => {
+    const p = zoned();
+    const { text } = commentsRequest(p, [
+      comment({ id: "c1", n: 1, text: "Remove the outer box", target: "web" }),
+      comment({ id: "c2", n: 2, text: "Remove this", x: 60, y: 60 }),
+    ]);
+    expect(text).toContain("1. [on node web (Process “Web”), inside node zone (Process “DMZ”)] Remove the outer box");
+    expect(text).toContain("2. [at x 60, y 60, over node zone (Process “DMZ”), which contains 2 nodes] Remove this");
+  });
+});
