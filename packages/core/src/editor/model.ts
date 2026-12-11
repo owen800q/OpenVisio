@@ -32,6 +32,42 @@ export interface NodeStyle {
   align: Align;
   /** Where the text sits in the box. Drawings saved before this existed have none: middle. */
   verticalAlign?: VerticalAlign;
+  /** A gradient that replaces the plain fill colour. */
+  gradient?: FillGradient;
+  /** Corner radius in pixels, applied to every corner of the outline. */
+  rounding?: number;
+}
+
+export interface GradientStop {
+  /** 0 to 1. */
+  offset: number;
+  color: string;
+  /** 0 to 1; 1 when left out. */
+  opacity?: number;
+}
+
+export interface FillGradient {
+  kind: "linear" | "radial";
+  /** Linear: direction in degrees, clockwise on screen, 0 is left to right. */
+  angle: number;
+  /** Radial: start point as fractions of the box, from the top-left corner. */
+  origin?: [number, number];
+  stops: GradientStop[];
+}
+
+/**
+ * Formatting of part of a node's text. Fields left out use the node style.
+ * Runs only apply while their texts joined still equal the node's text, so
+ * editing the text falls back to the node style.
+ */
+export interface TextRunStyle {
+  text: string;
+  bold?: boolean;
+  italic?: boolean;
+  underline?: boolean;
+  color?: string;
+  fontSize?: number;
+  fontFamily?: string;
 }
 
 export interface NodeImage {
@@ -57,6 +93,29 @@ export interface DiagramNode {
   image?: NodeImage;
   /** For "custom": outline with coordinates as fractions of the box (0 to 1). */
   path?: SubPath[];
+  /** Mixed formatting inside the text, e.g. a bold first line. */
+  runs?: TextRunStyle[];
+}
+
+/** The node's text runs, or `undefined` when there are none or they no longer match its text. */
+export function activeRuns(node: Pick<DiagramNode, "text" | "runs">): TextRunStyle[] | undefined {
+  if (!node.runs || node.runs.length === 0) return undefined;
+  return node.runs.map((r) => r.text).join("") === node.text ? node.runs : undefined;
+}
+
+const TEXT_STYLE_KEYS: (keyof NodeStyle)[] = ["fontFamily", "fontSize", "textColor", "bold", "italic", "underline"];
+
+/**
+ * Apply a style change to a node. A new fill colour replaces a gradient, and
+ * a change to the text format applies to all of the text, so it replaces any
+ * mixed formatting.
+ */
+export function restyleNode(node: DiagramNode, patch: Partial<NodeStyle>): DiagramNode {
+  const style: NodeStyle = { ...node.style, ...patch };
+  if ("fill" in patch && patch.fill !== node.style.fill && !("gradient" in patch)) delete style.gradient;
+  const next: DiagramNode = { ...node, style };
+  if (TEXT_STYLE_KEYS.some((k) => k in patch && patch[k] !== node.style[k])) delete next.runs;
+  return next;
 }
 
 export type EdgeEnd = { node: string } | { x: number; y: number };

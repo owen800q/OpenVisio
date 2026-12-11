@@ -340,7 +340,7 @@ export function applyOperations(
         if (moved) what.push("position");
         if (resized) what.push("size");
         if (next.type !== "image" && next.type !== "text") {
-          if (op.fill && op.fill !== node.style.fill) (next.style.fill = op.fill), what.push("fill");
+          if (op.fill && op.fill !== node.style.fill) (next.style.fill = op.fill), delete next.style.gradient, what.push("fill");
           if (op.stroke && op.stroke !== node.style.stroke) (next.style.stroke = op.stroke), what.push("line colour");
         }
         if (what.length === 0) break;

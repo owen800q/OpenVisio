@@ -6,6 +6,7 @@
  * `resolve.ts`.
  */
 import type { OpcPackage } from "./opc.js";
+import type { Theme } from "./theme.js";
 
 export interface Cell {
   /** Cached value, exactly as written in the file. */
@@ -122,6 +123,8 @@ export interface VisioDocument {
   /** Document colour table entries (index to #rrggbb). */
   colors: Map<number, string>;
   hasTheme: boolean;
+  /** The document theme, used for cells stored as "Themed". */
+  theme?: Theme;
 }
 
 export function cellValue(sheet: { cells: Map<string, Cell> }, name: string): string | undefined {
