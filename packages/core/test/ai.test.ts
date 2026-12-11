@@ -8,9 +8,11 @@ import {
   createDiagram,
   describePage,
   importVsdx,
+  newLayoutIssues,
   openVsdx,
   parseAiReply,
   removeItems,
+  reviewRequest,
   writeVsdx,
   type AiShape,
   type DiagramComment,
@@ -278,6 +280,47 @@ describe("containers", () => {
     // The loose connector follows both of its shapes.
     expect(next.edges.find((e) => e.id === "e2")).toMatchObject({ from: { x: 744, y: 204 }, to: { x: 576, y: 204 } });
     expect(changes).toEqual([{ kind: "change", text: "Move 3 shapes" }]);
+  });
+
+  it("arranges, fits and moves a zone with layout tools; earlier placements travel with the container", () => {
+    const ops = parseAiReply(
+      JSON.stringify({
+        operations: [
+          { op: "arrange", ids: ["mail", "web"], layout: "column", x: 72, y: 96, gap: 24 },
+          { op: "fit", id: "zone" },
+          { op: "update_node", id: "zone", x: 96, y: 48 },
+          { op: "align", ids: ["lan", "pc"], edge: "left" },
+          { op: "distribute", ids: ["lan", "pc"], axis: "vertical" },
+          // Already aligned and evenly spaced: no change is reported.
+        ],
+      }),
+    ).operations;
+    expect(ops.map((o) => o.op)).toEqual(["arrange", "fit", "update_node", "align", "distribute"]);
+    const { page: next, changes, skipped } = applyOperations(zoned(), ops, lookup);
+    expect(skipped).toEqual([]);
+    const at = (id: string) => next.nodes.find((n) => n.id === id)!;
+    // Column at (72, 96), 24 apart; the zone fits around it with room for its title, then moves with its contents.
+    expect(at("zone")).toMatchObject({ x: 96, y: 48, w: 192, h: 240 });
+    expect(at("mail")).toMatchObject({ x: 120, y: 96 });
+    expect(at("web")).toMatchObject({ x: 120, y: 192 });
+    expect(changes.map((c) => c.text)).toEqual([
+      "Arrange 2 shapes in a column",
+      "Fit Process “DMZ” around the 2 shapes inside",
+      "Change Process “DMZ”: position, with the 2 shapes inside",
+    ]);
+  });
+
+  it("finds problems a change introduced, not ones that were already there", () => {
+    const before = zoned();
+    const { page: after } = applyOperations(before, [{ op: "move", items: [{ id: "web", x: 312, y: 150 }, { id: "pc", x: 1100, y: 312 }] }], lookup);
+    const issues = newLayoutIssues(before, after);
+    expect(issues).toContain("web (Process “Web”) and mail (Process “Mail”) overlap.");
+    expect(issues.some((i) => i.startsWith("pc (Process “PC”) is partly outside the page"))).toBe(true);
+    expect(newLayoutIssues(before, before)).toEqual([]);
+    const text = reviewRequest("Tidy it", [{ kind: "change", text: "Move 2 shapes" }], before, after);
+    expect(text).toContain("You just changed the page for this request: Tidy it");
+    expect(text).toContain("- web (Process “Web”) and mail (Process “Mail”) overlap.");
+    expect(text).toContain('starts with "Looks good"');
   });
 
   it("names the container in comments", () => {

@@ -18,6 +18,10 @@ export interface AiSettings {
   askFirst: boolean;
   /** Send requests through the OpenVisio server instead of straight to the endpoint. */
   useRelay: boolean;
+  /** After changes are applied, have the agent review the result and suggest fixes. */
+  selfCheck: boolean;
+  /** Show the model a picture of the page when it checks its changes (needs a model that sees images). */
+  checkWithPicture: boolean;
 }
 
 export interface Preset {
@@ -48,6 +52,8 @@ export const DEFAULT_SETTINGS: AiSettings = {
   maxTokens: 4096,
   askFirst: true,
   useRelay: false,
+  selfCheck: true,
+  checkWithPicture: false,
 };
 
 const STORAGE_KEY = "openvisio.ai";
@@ -92,9 +98,18 @@ export async function fetchServerAi(): Promise<ServerAi> {
   }
 }
 
+export type ContentPart = { type: "text"; text: string } | { type: "image_url"; image_url: { url: string } };
+
 export interface ChatMessage {
   role: "system" | "user" | "assistant";
-  content: string;
+  /** Plain text, or text and images for models that accept images. */
+  content: string | ContentPart[];
+}
+
+/** True when an endpoint's error says the model cannot take images. */
+function refusesImages(messages: ChatMessage[], status: number, text: string): boolean {
+  const hasImages = messages.some((m) => Array.isArray(m.content) && m.content.some((p) => p.type === "image_url"));
+  return hasImages && status >= 400 && status < 500 && /image|vision|multimodal|multi-modal|image_url|content.*(array|list|type)/i.test(text);
 }
 
 export class AiError extends Error {}
@@ -158,7 +173,13 @@ export async function chat(settings: AiSettings, messages: ChatMessage[], signal
         : "The endpoint could not be reached. Check the address. If it is right, the service may not accept calls from a browser (CORS); ask whoever runs OpenVisio to turn on the server relay.",
     );
   }
-  if (!response.ok) throw new AiError(await errorText(response));
+  if (!response.ok) {
+    const detail = await errorText(response.clone());
+    if (refusesImages(messages, response.status, await response.text().catch(() => ""))) {
+      throw new AiError(`This model does not seem to accept images. Choose a model that can see images in AI settings, or send the message without the image. (${detail})`);
+    }
+    throw new AiError(detail);
+  }
   let data: unknown;
   try {
     data = await response.json();

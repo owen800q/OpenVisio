@@ -75,7 +75,7 @@ struct AppState {
 }
 
 /// Largest request the relay accepts and largest answer it passes back.
-const MAX_RELAY_REQUEST: usize = 2 * 1024 * 1024;
+const MAX_RELAY_REQUEST: usize = 16 * 1024 * 1024;
 const MAX_RELAY_RESPONSE: usize = 8 * 1024 * 1024;
 
 // connect-src is open because the AI agent calls the endpoint each person
