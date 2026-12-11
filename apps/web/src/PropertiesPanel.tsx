@@ -205,6 +205,15 @@ export function PropertiesPanel({ editor, onDuplicate, onDelete, onOrder }: Prop
                 { value: "right", label: "R", title: "Align right" },
               ]}
             />
+            <Seg
+              value={s.verticalAlign ?? "middle"}
+              onChange={(verticalAlign) => patchStyle({ verticalAlign }, "verticalAlign")}
+              options={[
+                { value: "top", label: "T", title: "Align top" },
+                { value: "middle", label: "M", title: "Align middle" },
+                { value: "bottom", label: "B", title: "Align bottom" },
+              ]}
+            />
           </div>
           <div className="row">
             <ColorField label="Text colour" value={s.textColor} onChange={(textColor) => patchStyle({ textColor }, "textColor")} />

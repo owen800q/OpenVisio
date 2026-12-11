@@ -31,10 +31,10 @@ function sample(): Diagram {
   const diagram = createDiagram();
   const page = diagram.pages[0]!;
   page.nodes.push(
-    node("a", "rounded", 100, 100, { style: { ...DEFAULT_STYLE, fill: "#dbe9f7", stroke: "#177dcc", bold: true, align: "left" } }),
+    node("a", "rounded", 100, 100, { style: { ...DEFAULT_STYLE, fill: "#dbe9f7", stroke: "#177dcc", bold: true, align: "left", verticalAlign: "top" } }),
     node("b", "diamond", 400, 300, { angle: 30, text: "Yes & <no>?" }),
     node("c", "image", 600, 100, { w: 64, h: 64, text: "Router", image: { dataUrl: PNG }, style: { ...DEFAULT_STYLE, fill: "none", stroke: "none" } }),
-    node("d", "text", 100, 400, { text: "Line 1\nLine 2", style: { ...DEFAULT_STYLE, fill: "none", stroke: "none" } }),
+    node("d", "text", 100, 400, { text: "Line 1\nLine 2", style: { ...DEFAULT_STYLE, fill: "none", stroke: "none", verticalAlign: "bottom" } }),
   );
   page.edges.push(
     { ...DEFAULT_EDGE, id: "e1", from: { node: "a" }, to: { node: "b" }, text: "next" },
