@@ -29,3 +29,4 @@ export * from "./editor/routing.js";
 export { writeVsdx, type WriteOptions } from "./editor/write.js";
 export { importVsdx } from "./editor/import.js";
 export * from "./editor/ai.js";
+export { closestInOrder, freeSpot, layeredLayout, type FlowDirection, type LayeredOptions, type LayoutItem, type Side } from "./editor/layout.js";

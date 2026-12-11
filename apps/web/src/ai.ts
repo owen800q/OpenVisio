@@ -22,6 +22,10 @@ export interface AiSettings {
   selfCheck: boolean;
   /** Show the model a picture of the page when it checks its changes (needs a model that sees images). */
   checkWithPicture: boolean;
+  /** Ask for JSON output (response_format json_object), on endpoints that accept it. */
+  jsonMode: boolean;
+  /** When some operations cannot be used, send the reasons back once and take the corrected answer. */
+  autoRepair: boolean;
 }
 
 export interface Preset {
@@ -54,6 +58,8 @@ export const DEFAULT_SETTINGS: AiSettings = {
   useRelay: false,
   selfCheck: true,
   checkWithPicture: false,
+  jsonMode: true,
+  autoRepair: true,
 };
 
 const STORAGE_KEY = "openvisio.ai";
@@ -147,24 +153,57 @@ export interface ChatAnswer {
   truncated: boolean;
 }
 
+/**
+ * What an endpoint and model turned out to accept. Endpoints differ: some
+ * refuse JSON mode, newer models want `max_completion_tokens` or a fixed
+ * temperature. What worked is remembered for this session, so later
+ * requests do not fail first.
+ */
+interface Accepts {
+  json: boolean;
+  tokens: "max_tokens" | "max_completion_tokens";
+  temperature: boolean;
+}
+
+const accepted = new Map<string, Accepts>();
+
+function acceptKey(settings: AiSettings): string {
+  return `${settings.useRelay ? "relay" : settings.baseUrl.trim().replace(/\/+$/, "")}|${settings.model.trim()}`;
+}
+
 /** Send a chat and return the assistant's text. */
 export async function chat(settings: AiSettings, messages: ChatMessage[], signal?: AbortSignal, maxTokens = settings.maxTokens): Promise<ChatAnswer> {
   const send = (body: Record<string, unknown>) =>
     fetch(endpoint(settings, "/chat/completions"), { method: "POST", headers: headers(settings), body: JSON.stringify(body), signal: signal ?? null });
-  const body: Record<string, unknown> = { model: settings.model.trim(), messages, temperature: settings.temperature };
-  if (maxTokens > 0) body["max_tokens"] = maxTokens;
+  const wantJson = settings.jsonMode !== false;
+  const key = acceptKey(settings);
+  let accepts: Accepts = accepted.get(key) ?? { json: true, tokens: "max_tokens", temperature: true };
+  const build = (a: Accepts): Record<string, unknown> => {
+    const body: Record<string, unknown> = { model: settings.model.trim(), messages };
+    if (a.temperature) body["temperature"] = settings.temperature;
+    if (maxTokens > 0) body[a.tokens] = maxTokens;
+    if (wantJson && a.json) body["response_format"] = { type: "json_object" };
+    return body;
+  };
   let response: Response;
   try {
-    response = await send(body);
-    if (response.status === 400) {
-      // Some newer models take `max_completion_tokens` and a fixed temperature instead.
+    response = await send(build(accepts));
+    // Adjust to what the endpoint says it does not take, a step at a time.
+    for (let attempt = 0; attempt < 4 && (response.status === 400 || response.status === 422); attempt++) {
       const text = await response.clone().text();
-      if (/max_completion_tokens|temperature/i.test(text)) {
-        const retry: Record<string, unknown> = { model: body["model"], messages };
-        if (maxTokens > 0) retry["max_completion_tokens"] = maxTokens;
-        response = await send(retry);
-      }
+      const next = { ...accepts };
+      if (wantJson && next.json && /response_format|json_object|json[ _]mode|json_schema|structured output/i.test(text)) next.json = false;
+      else if (maxTokens > 0 && next.tokens === "max_tokens" && /max_completion_tokens|max_tokens/i.test(text)) next.tokens = "max_completion_tokens";
+      else if (next.temperature && /temperature/i.test(text)) next.temperature = false;
+      // A refusal that names nothing: JSON mode is the usual cause, so try once without it.
+      else if (wantJson && next.json && attempt === 0) next.json = false;
+      else break;
+      const retry = await send(build(next));
+      if (!retry.ok && retry.status !== 400 && retry.status !== 422) break;
+      response = retry;
+      accepts = next;
     }
+    if (response.ok) accepted.set(key, accepts);
   } catch (e) {
     if (e instanceof DOMException && e.name === "AbortError") throw new AiError("Stopped.");
     throw new AiError(
@@ -189,13 +228,18 @@ export async function chat(settings: AiSettings, messages: ChatMessage[], signal
   const choice = (data as { choices?: { message?: { content?: unknown }; finish_reason?: unknown }[] }).choices?.[0];
   const content = choice?.message?.content;
   const truncated = choice?.finish_reason === "length";
-  if (typeof content === "string") return { text: content, truncated };
+  let text: string | undefined;
+  if (typeof content === "string") text = content;
   // Some services answer with a list of parts.
-  if (Array.isArray(content)) {
-    const text = content.map((part: unknown) => (part && typeof part === "object" && typeof (part as { text?: unknown }).text === "string" ? (part as { text: string }).text : "")).join("");
-    return { text, truncated };
+  else if (Array.isArray(content)) {
+    text = content.map((part: unknown) => (part && typeof part === "object" && typeof (part as { text?: unknown }).text === "string" ? (part as { text: string }).text : "")).join("");
   }
-  throw new AiError("The endpoint's answer has no message in it.");
+  if (text === undefined) throw new AiError("The endpoint's answer has no message in it.");
+  if (text.trim() === "" && !truncated && wantJson && accepts.json) {
+    // Some endpoints answer JSON mode with nothing at all now and then; ask once more without it.
+    return chat({ ...settings, jsonMode: false }, messages, signal, maxTokens);
+  }
+  return { text, truncated };
 }
 
 /** Names of the models the endpoint lists, when it supports listing. */

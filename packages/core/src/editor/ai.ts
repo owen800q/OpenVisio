@@ -11,6 +11,7 @@ import {
   DEFAULT_STYLE,
   newId,
   removeItems,
+  restyleNode,
   type Dash,
   type DiagramComment,
   type DiagramEdge,
@@ -20,6 +21,7 @@ import {
   type NodeStyle,
   type Routing,
 } from "./model.js";
+import { freeSpot, layeredLayout, type FlowDirection, type Side } from "./layout.js";
 
 /** A shape the agent may place, as the app's catalogue describes it. */
 export interface AiShape {
@@ -35,16 +37,44 @@ export interface AiShape {
 
 export type ShapeLookup = (key: string) => AiShape | undefined;
 
+/** How a node looks. Colours are #rrggbb; sizes are pixels. */
+export interface NodeLook {
+  fill?: string;
+  stroke?: string;
+  text_color?: string;
+  font_size?: number;
+  bold?: boolean;
+  italic?: boolean;
+  line_width?: number;
+  /** The outline's dash pattern. */
+  dash?: Dash;
+}
+
+/** Arrowheads on a connector. */
+export type Arrows = "end" | "start" | "both" | "none";
+
+/** How a connector looks. */
+export interface EdgeLook {
+  text?: string;
+  dash?: Dash;
+  routing?: Routing;
+  stroke?: string;
+  line_width?: number;
+  arrows?: Arrows;
+}
+
 export type AiOperation =
-  | { op: "add_node"; id?: string; shape: string; text?: string; x?: number; y?: number; w?: number; h?: number; fill?: string; stroke?: string }
-  | { op: "update_node"; id: string; shape?: string; text?: string; x?: number; y?: number; w?: number; h?: number; fill?: string; stroke?: string }
-  | { op: "add_edge"; id?: string; from: string; to: string; text?: string; dash?: Dash; routing?: Routing }
-  | { op: "update_edge"; id: string; from?: string; to?: string; text?: string; dash?: Dash; routing?: Routing }
+  | ({ op: "add_node"; id?: string; shape: string; text?: string; x?: number; y?: number; w?: number; h?: number; near?: string; side?: Side; inside?: string } & NodeLook)
+  | ({ op: "update_node"; id: string; shape?: string; text?: string; x?: number; y?: number; w?: number; h?: number; angle?: number; order?: "front" | "back" } & NodeLook)
+  | ({ op: "add_edge"; id?: string; from: string; to: string } & EdgeLook)
+  | ({ op: "update_edge"; id: string; from?: string; to?: string } & EdgeLook)
+  | ({ op: "insert"; id?: string; from: string; to: string; shape: string; text?: string } & NodeLook)
   | { op: "delete"; id: string; keep_contents?: boolean }
   | { op: "move"; items: { id: string; x: number; y: number }[] }
   | { op: "arrange"; ids: string[]; layout: "row" | "column" | "grid"; x?: number; y?: number; gap?: number; columns?: number }
   | { op: "align"; ids: string[]; edge: AlignEdge }
   | { op: "distribute"; ids: string[]; axis: "horizontal" | "vertical" }
+  | { op: "layout"; ids?: string[]; direction?: FlowDirection; gap?: number }
   | { op: "fit"; id: string; padding?: number };
 
 export type AlignEdge = "left" | "center" | "right" | "top" | "middle" | "bottom";
@@ -56,6 +86,8 @@ export interface AiReply {
   partial?: boolean;
   /** The answer had no JSON object at all, only prose, so it cannot have changed anything. */
   prose?: boolean;
+  /** Operations that could not be read, each with the reason, so the model can be asked to correct them. */
+  rejected?: string[];
 }
 
 export interface AiChange {
@@ -78,9 +110,51 @@ function num(value: unknown, min: number, max: number): number | undefined {
   return typeof n === "number" && Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : undefined;
 }
 
+/** Colour names models use often, as #rrggbb. */
+const COLOR_NAMES: Record<string, string> = {
+  black: "#000000", white: "#ffffff", gray: "#808080", grey: "#808080", lightgray: "#d3d3d3", lightgrey: "#d3d3d3", darkgray: "#a9a9a9", darkgrey: "#a9a9a9",
+  red: "#ff0000", darkred: "#8b0000", green: "#008000", lightgreen: "#90ee90", darkgreen: "#006400", blue: "#0000ff", lightblue: "#add8e6", darkblue: "#00008b",
+  navy: "#000080", yellow: "#ffff00", lightyellow: "#ffffe0", orange: "#ffa500", purple: "#800080", pink: "#ffc0cb", brown: "#a52a2a", cyan: "#00ffff", teal: "#008080",
+};
+
 function color(value: unknown): string | undefined {
-  if (value === "none") return "none";
-  return typeof value === "string" && /^#[0-9a-f]{6}$/i.test(value) ? value.toLowerCase() : undefined;
+  if (typeof value !== "string") return undefined;
+  const v = value.trim().toLowerCase();
+  if (v === "none" || v === "transparent") return "none";
+  if (/^#[0-9a-f]{6}$/.test(v)) return v;
+  if (/^#[0-9a-f]{3}$/.test(v)) return `#${[...v.slice(1)].map((c) => c + c).join("")}`;
+  return COLOR_NAMES[v.replace(/[\s_-]+/g, "")];
+}
+
+/** Other names models give operations, from other tools' vocabularies. */
+const OP_ALIASES: Record<string, string> = {
+  add_shape: "add_node", create_node: "add_node", create_shape: "add_node",
+  update_shape: "update_node", modify_node: "update_node", edit_node: "update_node", change_node: "update_node", set_node: "update_node",
+  connect: "add_edge", add_connector: "add_edge", add_link: "add_edge", add_connection: "add_edge", create_edge: "add_edge",
+  update_connector: "update_edge", modify_edge: "update_edge", edit_edge: "update_edge",
+  remove: "delete", delete_node: "delete", delete_edge: "delete", delete_shape: "delete", delete_connector: "delete", remove_node: "delete", remove_edge: "delete",
+  insert_node: "insert", insert_between: "insert", auto_layout: "layout", relayout: "layout",
+};
+
+/** Accept the field names other tools use for the same thing. */
+function normaliseOperation(o: Record<string, unknown>): Record<string, unknown> {
+  const out = { ...o };
+  const op = typeof o["op"] === "string" ? o["op"] : typeof o["action"] === "string" ? o["action"] : typeof o["type"] === "string" ? o["type"] : undefined;
+  if (op !== undefined) out["op"] = OP_ALIASES[op.trim().toLowerCase()] ?? op.trim().toLowerCase();
+  const rename = (from: string, to: string) => {
+    if (out[to] === undefined && out[from] !== undefined) out[to] = out[from];
+  };
+  rename("source", "from");
+  rename("target", "to");
+  rename("label", "text");
+  rename("width", "w");
+  rename("height", "h");
+  rename("color", out["op"] === "add_edge" || out["op"] === "update_edge" ? "stroke" : "fill");
+  rename("fill_color", "fill");
+  rename("line_color", "stroke");
+  rename("border_color", "stroke");
+  if (out["op"] === "add_node" && out["shape"] === undefined && typeof o["op"] === "string" && typeof o["type"] === "string") out["shape"] = o["type"];
+  return out;
 }
 
 function oneOf<T extends string>(value: unknown, options: readonly T[]): T | undefined {
@@ -93,36 +167,77 @@ function compact<T extends object>(value: T): T {
   return value;
 }
 
-function readOperation(raw: unknown): AiOperation | undefined {
-  if (!raw || typeof raw !== "object") return undefined;
-  const o = raw as Record<string, unknown>;
+function bool(value: unknown): boolean | undefined {
+  return value === true || value === "true" ? true : value === false || value === "false" ? false : undefined;
+}
+
+const SIDES = ["below", "right", "above", "left"] as const;
+const DASHES = ["solid", "dashed", "dotted"] as const;
+
+/** Read the model's version of an id list; a single id is accepted too. */
+function idList(value: unknown): string[] {
+  const list = Array.isArray(value) ? value : typeof value === "string" ? [value] : [];
+  return list.slice(0, MAX_MOVES).map((v) => str(v, 64)).filter((v): v is string => !!v);
+}
+
+/**
+ * Check one operation from the model. Returns the operation with only safe,
+ * bounded values, or the reason it cannot be used, which is shown to the
+ * person and sent back to the model when it is asked to correct its answer.
+ */
+function readOperation(raw: unknown): AiOperation | string {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return "it is not an object";
+  const o = normaliseOperation(raw as Record<string, unknown>);
   const id = str(o["id"], 64);
+  const look: NodeLook = {
+    fill: color(o["fill"]),
+    stroke: color(o["stroke"]),
+    text_color: color(o["text_color"]),
+    font_size: num(o["font_size"], 4, 400),
+    bold: bool(o["bold"]),
+    italic: bool(o["italic"]),
+    line_width: num(o["line_width"], 0, 50),
+    dash: oneOf(o["dash"], DASHES),
+  };
   const box = {
     text: str(o["text"]),
     x: num(o["x"], -5000, 50000),
     y: num(o["y"], -5000, 50000),
     w: num(o["w"], 8, 5000),
     h: num(o["h"], 8, 5000),
-    fill: color(o["fill"]),
-    stroke: color(o["stroke"]),
+    ...look,
   };
-  const line = {
+  const arrows = oneOf(o["arrows"], ["end", "start", "both", "none"] as const);
+  const line: EdgeLook = {
     text: str(o["text"], 200),
-    dash: oneOf(o["dash"], ["solid", "dashed", "dotted"] as const),
+    dash: oneOf(o["dash"], DASHES),
     routing: oneOf(o["routing"], ["orthogonal", "straight"] as const),
+    stroke: color(o["stroke"]),
+    line_width: num(o["line_width"], 0, 50),
+    arrows,
   };
   const shape = str(o["shape"], 64);
   const from = str(o["from"], 64);
   const to = str(o["to"], 64);
-  switch (o["op"]) {
+  const op = o["op"];
+  switch (op) {
     case "add_node":
-      return shape ? compact({ op: "add_node" as const, id, shape, ...box }) : undefined;
-    case "update_node":
-      return id ? compact({ op: "update_node" as const, id, shape, ...box }) : undefined;
+      if (!shape) return 'add_node needs "shape", a key from the shape list';
+      return compact({ op: "add_node" as const, id, shape, ...box, near: str(o["near"], 64), side: oneOf(o["side"], SIDES), inside: str(o["inside"], 64) });
+    case "update_node": {
+      if (!id) return 'update_node needs "id"';
+      const order = oneOf(o["order"], ["front", "back"] as const);
+      return compact({ op: "update_node" as const, id, shape, ...box, angle: num(o["angle"], -3600, 3600), order });
+    }
     case "add_edge":
-      return from && to ? compact({ op: "add_edge" as const, id, from, to, ...line }) : undefined;
+      if (!from || !to) return 'add_edge needs "from" and "to"';
+      return compact({ op: "add_edge" as const, id, from, to, ...line });
     case "update_edge":
-      return id ? compact({ op: "update_edge" as const, id, from, to, ...line }) : undefined;
+      if (!id) return 'update_edge needs "id", the connector\'s id';
+      return compact({ op: "update_edge" as const, id, from, to, ...line });
+    case "insert":
+      if (!from || !to || !shape) return 'insert needs "from", "to" and "shape"';
+      return compact({ op: "insert" as const, id, from, to, shape, text: str(o["text"]), ...look });
     case "move": {
       const raw = Array.isArray(o["items"]) ? o["items"].slice(0, MAX_MOVES) : [];
       const items = raw.flatMap((item: unknown) => {
@@ -132,20 +247,25 @@ function readOperation(raw: unknown): AiOperation | undefined {
         const y = num(v["y"], -5000, 50000);
         return itemId && x !== undefined && y !== undefined ? [{ id: itemId, x, y }] : [];
       });
-      return items.length > 0 ? { op: "move", items } : undefined;
+      return items.length > 0 ? { op: "move", items } : 'move needs "items": [["<id>", x, y], ...]';
+    }
+    case "layout": {
+      const ids = idList(o["ids"]);
+      const direction = oneOf(o["direction"], ["down", "right"] as const);
+      return compact({ op: "layout" as const, ids: ids.length > 0 ? ids : undefined, direction, gap: num(o["gap"], 8, 1000) });
     }
     case "arrange":
     case "align":
     case "distribute": {
-      const ids = (Array.isArray(o["ids"]) ? o["ids"] : []).slice(0, MAX_MOVES).map((v) => str(v, 64)).filter((v): v is string => !!v);
-      if (ids.length === 0) return undefined;
-      if (o["op"] === "align") {
+      const ids = idList(o["ids"]);
+      if (ids.length === 0) return `${op} needs "ids", a list of node ids`;
+      if (op === "align") {
         const edge = oneOf(o["edge"], ["left", "center", "right", "top", "middle", "bottom"] as const);
-        return edge ? { op: "align", ids, edge } : undefined;
+        return edge ? { op: "align", ids, edge } : 'align needs "edge": left, center, right, top, middle or bottom';
       }
-      if (o["op"] === "distribute") {
+      if (op === "distribute") {
         const axis = oneOf(o["axis"], ["horizontal", "vertical"] as const);
-        return axis ? { op: "distribute", ids, axis } : undefined;
+        return axis ? { op: "distribute", ids, axis } : 'distribute needs "axis": horizontal or vertical';
       }
       const layout = oneOf(o["layout"], ["row", "column", "grid"] as const) ?? "row";
       return compact({
@@ -159,12 +279,24 @@ function readOperation(raw: unknown): AiOperation | undefined {
       });
     }
     case "fit":
-      return id ? compact({ op: "fit" as const, id, padding: num(o["padding"], 0, 500) }) : undefined;
+      return id ? compact({ op: "fit" as const, id, padding: num(o["padding"], 0, 500) }) : 'fit needs "id", the container\'s id';
     case "delete":
-      return id ? (o["keep_contents"] === true ? { op: "delete", id, keep_contents: true } : { op: "delete", id }) : undefined;
+      if (!id) return 'delete needs "id"';
+      return o["keep_contents"] === true ? { op: "delete", id, keep_contents: true } : { op: "delete", id };
     default:
-      return undefined;
+      return typeof op === "string" ? `there is no operation "${op.slice(0, 40)}"` : 'it has no "op"';
   }
+}
+
+/** A short form of a rejected operation, to name it in messages. */
+function sketch(raw: unknown): string {
+  let text: string;
+  try {
+    text = JSON.stringify(raw) ?? String(raw);
+  } catch {
+    text = String(raw);
+  }
+  return text.length > 120 ? `${text.slice(0, 119)}…` : text;
 }
 
 interface Scan {
@@ -201,43 +333,114 @@ function asObject(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
 }
 
-function tryParse(text: string): Record<string, unknown> | undefined {
-  try {
-    return asObject(JSON.parse(text));
-  } catch {
-    return undefined;
+/**
+ * JSON as models loosely write it: comments and trailing commas are
+ * removed, outside strings.
+ */
+function loosen(text: string): string {
+  let out = "";
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    if (inString) {
+      out += ch;
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') inString = true;
+    else if (ch === "/" && text[i + 1] === "/") {
+      const end = text.indexOf("\n", i);
+      i = end < 0 ? text.length : end - 1;
+      continue;
+    } else if (ch === "/" && text[i + 1] === "*") {
+      const end = text.indexOf("*/", i + 2);
+      i = end < 0 ? text.length : end + 1;
+      continue;
+    } else if (ch === ",") {
+      let j = i + 1;
+      while (j < text.length && /\s/.test(text[j]!)) j++;
+      if (text[j] === "}" || text[j] === "]") continue;
+    }
+    out += ch;
   }
+  return out;
+}
+
+function parseLoose(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    try {
+      return JSON.parse(loosen(text));
+    } catch {
+      return undefined;
+    }
+  }
+}
+
+function tryParse(text: string): Record<string, unknown> | undefined {
+  return asObject(parseLoose(text));
+}
+
+const isAnswer = (o: Record<string, unknown> | undefined): o is Record<string, unknown> => o !== undefined && ("operations" in o || "reply" in o);
+/** The answer itself, or one wrapped one level deep, e.g. {"response": {...}}. */
+function answerIn(o: Record<string, unknown> | undefined): Record<string, unknown> | undefined {
+  if (!o) return undefined;
+  if (isAnswer(o)) return o;
+  for (const value of Object.values(o)) if (isAnswer(asObject(value))) return asObject(value);
+  return undefined;
 }
 
 /**
  * Find the answer object in a model's text. Models often write prose, code
- * fences or a <think> section around it, and an answer that hit the token
- * limit stops in the middle: then the operations that were complete are kept.
+ * fences or a <think> section around it, sometimes a draft before the final
+ * answer (the last one wins), and an answer that hit the token limit stops
+ * in the middle: then the operations that were complete are kept.
  */
-function extractAnswer(text: string): { value: Record<string, unknown>; partial: boolean } | undefined {
-  const isAnswer = (o: Record<string, unknown> | undefined) => o !== undefined && ("operations" in o || "reply" in o);
-  let salvage: Record<string, unknown> | undefined;
+function extractAnswer(text: string): { value: Record<string, unknown>; partial: boolean; start: number } | undefined {
+  let found: { value: Record<string, unknown>; start: number } | undefined;
   let tries = 0;
-  for (let start = text.indexOf("{"); start >= 0 && tries < 200; start = text.indexOf("{", start + 1), tries++) {
+  let start = text.indexOf("{");
+  while (start >= 0 && tries++ < 400) {
     const scan = scanJson(text, start);
     if (scan.end !== undefined) {
-      const value = tryParse(text.slice(start, scan.end));
-      if (isAnswer(value)) return { value: value!, partial: false };
+      const parsed = tryParse(text.slice(start, scan.end));
+      const value = answerIn(parsed);
+      if (value) found = { value, start };
+      // A complete object is skipped whole; text that only looks like one is stepped over a brace at a time.
+      start = text.indexOf("{", parsed ? scan.end : start + 1);
       continue;
     }
-    if (!salvage && scan.cut) {
-      // Close what was open at the last complete value, dropping the unfinished one.
+    if (!found && scan.cut) {
+      // Never closed, so everything after is inside it. Close what was open at the last complete value, dropping the unfinished one.
       const closers = [...scan.cut.open].reverse().join("");
-      const value = tryParse(text.slice(start, scan.cut.at) + closers);
-      if (isAnswer(value)) salvage = value;
+      const value = answerIn(tryParse(text.slice(start, scan.cut.at) + closers));
+      if (value) return { value, partial: true, start };
+    }
+    if (!found && !scan.cut) break;
+    start = text.indexOf("{", start + 1);
+  }
+  if (found) return { ...found, partial: false };
+  // A bare list of operations, without the object around it.
+  for (let at = text.indexOf("["), n = 0; at >= 0 && n < 50; at = text.indexOf("[", at + 1), n++) {
+    const scan = scanJson(text, at);
+    if (scan.end === undefined) continue;
+    const list = parseLoose(text.slice(at, scan.end));
+    if (Array.isArray(list) && list.length > 0 && list.every((v) => asObject(v) !== undefined && ("op" in v || "action" in v))) {
+      return { value: { operations: list }, partial: false, start: at };
     }
   }
-  return salvage ? { value: salvage, partial: true } : undefined;
+  return undefined;
 }
 
-/** Reasoning models may include their thinking in the answer. */
+/** Reasoning models may include their thinking in the answer, sometimes without the opening tag. */
 function stripThinking(content: string): string {
-  return content.replace(/<think(?:ing)?>[\s\S]*?(?:<\/think(?:ing)?>|$)/gi, "").trim();
+  const text = content.replace(/<think(?:ing)?>[\s\S]*?(?:<\/think(?:ing)?>|$)/gi, "");
+  const close = text.search(/<\/think(?:ing)?>(?![\s\S]*<\/think)/i);
+  return (close >= 0 ? text.slice(text.indexOf(">", close) + 1) : text).trim();
 }
 
 /**
@@ -252,11 +455,20 @@ export function parseAiReply(content: string): AiReply {
   if (!found) return { reply: text.slice(0, 20000), operations: [], prose: true };
   const o = found.value;
   const list = Array.isArray(o["operations"]) ? o["operations"].slice(0, MAX_OPERATIONS) : [];
-  const operations = list.map(readOperation).filter((op): op is AiOperation => op !== undefined);
+  const operations: AiOperation[] = [];
+  const rejected: string[] = [];
+  list.forEach((raw: unknown, i: number) => {
+    const read = readOperation(raw);
+    if (typeof read === "string") rejected.push(`Operation ${i + 1} ${sketch(raw)} was not used: ${read}.`);
+    else operations.push(read);
+  });
   // Prose the model wrote before the JSON is a fair reply when the JSON has none.
-  const before = text.slice(0, text.indexOf("{")).replace(/```(?:json)?/gi, "").trim();
+  const before = text.slice(0, found.start).replace(/```(?:json)?/gi, "").trim();
   const reply = str(o["reply"], 20000) ?? (before ? before.slice(0, 20000) : operations.length > 0 ? "" : text.slice(0, 20000));
-  return found.partial ? { reply, operations, partial: true } : { reply, operations };
+  const result: AiReply = { reply, operations };
+  if (found.partial) result.partial = true;
+  if (rejected.length > 0) result.rejected = rejected.slice(0, 40);
+  return result;
 }
 
 
@@ -352,6 +564,27 @@ function quote(text: string): string {
 
 const GRID = 24;
 const snapToGrid = (v: number) => Math.round(v / GRID) * GRID;
+/** Space the editor leaves between shapes it places itself. */
+const GAP = 48;
+
+/** Which way most connectors on a page run: down the page unless most run across it. */
+function flowOf(page: DiagramPage): FlowDirection {
+  const byId = new Map(page.nodes.map((n) => [n.id, n]));
+  let across = 0;
+  let down = 0;
+  for (const e of page.edges) {
+    const a = byId.get(endNode(page, e.from) ?? "");
+    const b = byId.get(endNode(page, e.to) ?? "");
+    if (!a || !b || a === b) continue;
+    const dx = Math.abs(b.x + b.w / 2 - (a.x + a.w / 2));
+    const dy = Math.abs(b.y + b.h / 2 - (a.y + a.h / 2));
+    if (dx > dy) across++;
+    else down++;
+  }
+  return across > down ? "right" : "down";
+}
+
+const normal = (text: string) => text.replace(/\s+/g, " ").trim().toLowerCase();
 
 /** Where arrange, align and distribute put each shape: new top-left corners by id. */
 function layoutTargets(op: Extract<AiOperation, { op: "arrange" | "align" | "distribute" }>, group: DiagramNode[]): Map<string, [number, number]> {
@@ -393,7 +626,8 @@ function layoutTargets(op: Extract<AiOperation, { op: "arrange" | "align" | "dis
     const sorted = [...group].sort((a, b) => (horizontal ? a.x - b.x : a.y - b.y));
     const total = sorted.reduce((sum, n) => sum + (horizontal ? n.w : n.h), 0);
     const span = horizontal ? x1 - x0 : y1 - y0;
-    const gap = sorted.length > 1 ? (span - total) / (sorted.length - 1) : 0;
+    // Shapes that do not fit between the first and the last are spread further instead of overlapping.
+    const gap = sorted.length > 1 ? Math.max(GRID, (span - total) / (sorted.length - 1)) : 0;
     let at = horizontal ? x0 : y0;
     for (const n of sorted) {
       out.set(n.id, horizontal ? [Math.round(at), n.y] : [n.x, Math.round(at)]);
@@ -439,7 +673,9 @@ export function applyOperations(
         ? op.items.map((i) => i.id)
         : op.op === "arrange" || op.op === "align" || op.op === "distribute"
           ? op.ids
-          : [];
+          : op.op === "layout"
+            ? (op.ids ?? [])
+            : [];
   /** How many later operations still place each shape; only those are not carried, earlier placements travel along. */
   const pending = new Map<string, number>();
   for (const op of operations) for (const id of placedBy(op)) pending.set(id, (pending.get(id) ?? 0) + 1);
@@ -500,23 +736,172 @@ export function applyOperations(
     const exact = nodes.find((n) => n.id === real(id));
     if (exact) return exact;
     // Models sometimes name a shape by its text instead of its id; accept that when only one shape has that text.
-    const key = id.replace(/\s+/g, " ").trim().toLowerCase();
+    const key = normal(id);
     if (!key) return undefined;
-    const named = nodes.filter((n) => n.text.replace(/\s+/g, " ").trim().toLowerCase() === key);
+    const named = nodes.filter((n) => normal(n.text) === key);
+    return named.length === 1 ? named[0] : undefined;
+  };
+  const findEdge = (id: string) => {
+    const exact = edges.find((e) => e.id === real(id));
+    if (exact) return exact;
+    // A connector named by its label, when only one has that label.
+    const key = normal(id);
+    if (!key) return undefined;
+    const named = edges.filter((e) => normal(e.text) === key);
     return named.length === 1 ? named[0] : undefined;
   };
   const label = (node: DiagramNode) => `${node.name} ${quote(node.text)}`;
+  const current = (): DiagramPage => ({ ...page, nodes, edges });
+  /** The containers a shape is in, innermost first. */
+  const ancestors = (id: string, parents = containers(current())): string[] => {
+    const out: string[] = [];
+    for (let p = parents.get(id); p !== undefined && !out.includes(p); p = parents.get(p)) out.push(p);
+    return out;
+  };
+  /** Room for the title at the top of a container. */
+  const titleRoom = (n: DiagramNode) => (n.text.trim() ? 48 : 24);
 
-  // New shapes without a position go under everything else, in a column.
+  /** Apply the look an operation asks for; what changed is added to `what`. */
+  const paint = (node: DiagramNode, look: NodeLook, what: string[]): DiagramNode => {
+    const patch: Partial<NodeStyle> = {};
+    const s = node.style;
+    if (node.type !== "image" && node.type !== "text") {
+      if (look.fill && look.fill !== s.fill) (patch.fill = look.fill), what.push("fill");
+      if (look.stroke && look.stroke !== s.stroke) (patch.stroke = look.stroke), what.push("line colour");
+      if (look.line_width !== undefined && look.line_width !== s.strokeWidth) (patch.strokeWidth = look.line_width), what.push("line width");
+      if (look.dash && look.dash !== s.dash) (patch.dash = look.dash), what.push(`${look.dash} outline`);
+    }
+    if (look.text_color && look.text_color !== "none" && look.text_color !== s.textColor) (patch.textColor = look.text_color), what.push("text colour");
+    if (look.font_size !== undefined && look.font_size !== s.fontSize) (patch.fontSize = look.font_size), what.push("font size");
+    if (look.bold !== undefined && look.bold !== s.bold) (patch.bold = look.bold), what.push(look.bold ? "bold" : "not bold");
+    if (look.italic !== undefined && look.italic !== s.italic) (patch.italic = look.italic), what.push(look.italic ? "italic" : "not italic");
+    return Object.keys(patch).length > 0 ? restyleNode(node, patch) : node;
+  };
+  const paintEdge = (edge: DiagramEdge, look: EdgeLook, what: string[]): DiagramEdge => {
+    const next: DiagramEdge = { ...edge };
+    if (look.text !== undefined && look.text !== edge.text) (next.text = look.text), what.push(`label to ${quote(look.text)}`);
+    if (look.dash && look.dash !== edge.dash) (next.dash = look.dash), what.push(look.dash);
+    if (look.routing && look.routing !== edge.routing) (next.routing = look.routing), what.push(look.routing);
+    if (look.stroke && look.stroke !== "none" && look.stroke !== edge.stroke) (next.stroke = look.stroke), what.push("colour");
+    if (look.line_width !== undefined && look.line_width !== edge.strokeWidth) (next.strokeWidth = look.line_width), what.push("line width");
+    if (look.arrows) {
+      const start = look.arrows === "start" || look.arrows === "both";
+      const end = look.arrows === "end" || look.arrows === "both";
+      if (start !== edge.startArrow || end !== edge.endArrow) (next.startArrow = start), (next.endArrow = end), what.push(look.arrows === "none" ? "no arrows" : `arrows at ${look.arrows === "both" ? "both ends" : `the ${look.arrows}`}`);
+    }
+    return next;
+  };
+
+  /**
+   * Grow a container, and the containers around it, so that a box fits
+   * inside with room to spare. Nothing inside moves. Returns the names of
+   * the containers that grew.
+   */
+  const growAround = (containerId: string, box: Box): string[] => {
+    const parents = containers(current());
+    const grown: string[] = [];
+    let need = box;
+    for (let id: string | undefined = containerId; id !== undefined; id = parents.get(id)) {
+      const c = nodes.find((n) => n.id === id);
+      if (!c || c.angle) break;
+      const want = { x0: Math.min(c.x, need.x0 - 24), y0: Math.min(c.y, need.y0 - titleRoom(c)), x1: Math.max(c.x + c.w, need.x1 + 24), y1: Math.max(c.y + c.h, need.y1 + 24) };
+      if (want.x0 === c.x && want.y0 === c.y && want.x1 === c.x + c.w && want.y1 === c.y + c.h) break;
+      const next = { ...c, x: Math.round(want.x0), y: Math.round(want.y0), w: Math.round(want.x1 - want.x0), h: Math.round(want.y1 - want.y0) };
+      nodes = nodes.map((n) => (n.id === c.id ? next : n));
+      grown.push(label(c));
+      need = boxOf(next);
+    }
+    return grown;
+  };
+
+  /**
+   * Make room in a flow: every shape that starts past `line` (below it, or
+   * right of it) moves on by `amount`, and containers that the line runs
+   * through grow by as much, so what is inside them stays inside.
+   * Returns how many shapes moved.
+   */
+  const makeRoom = (vertical: boolean, line: number, amount: number): number => {
+    const parents = containers(current());
+    const holders = new Set(parents.values());
+    const movers = new Set<string>();
+    const growers = new Set<string>();
+    for (const n of nodes) {
+      const b = boxOf(n);
+      if ((vertical ? b.y0 : b.x0) >= line) movers.add(n.id);
+      else if ((vertical ? b.y1 : b.x1) > line && holders.has(n.id) && !n.angle) growers.add(n.id);
+    }
+    const snap = snapshot();
+    let count = 0;
+    for (const id of movers) {
+      // Shapes inside a container that moves are carried with it.
+      if (ancestors(id, parents).some((p) => movers.has(p))) continue;
+      const n = nodes.find((x) => x.id === id);
+      if (!n) continue;
+      count += 1 + place(n, vertical ? { ...n, y: n.y + amount } : { ...n, x: n.x + amount }, snap);
+    }
+    nodes = nodes.map((n) => (growers.has(n.id) ? (vertical ? { ...n, h: n.h + amount } : { ...n, w: n.w + amount }) : n));
+    return count;
+  };
+
+  // New shapes with no way to place them go under everything else, in a column.
   let nextY = nodes.reduce((bottom, n) => Math.max(bottom, n.y + n.h), 0) + 48;
   const columnX = nodes.length > 0 ? Math.min(...nodes.map((n) => n.x)) : Math.round(page.width / 2 - 72);
+  const flow = flowOf(page);
+  const forward: Side = flow === "right" ? "right" : "below";
+  const backward: Side = flow === "right" ? "left" : "above";
 
-  for (const op of operations) {
-    applyOne(op);
+  /**
+   * Where a new shape goes when the model gives no coordinates: next to the
+   * shape named by `near`, inside the container named by `inside`, or next
+   * to the shape a later connector in this answer joins it to. The editor
+   * finds free room there, so the model never has to work out positions.
+   */
+  const position = (size: { w: number; h: number }, op: Extract<AiOperation, { op: "add_node" }>, index: number): { x: number; y: number; container?: string } => {
+    if (op.x !== undefined || op.y !== undefined) return { x: Math.round(op.x ?? columnX), y: Math.round(op.y ?? nextY) };
+    const parents = containers(current());
+    let anchor = op.near !== undefined ? findNode(op.near) : undefined;
+    let side = op.side;
+    let holder = op.inside !== undefined ? findNode(op.inside) : undefined;
+    if (op.near !== undefined && !anchor) skipped.push(`No shape with id ${op.near} to place a new shape near; it was placed by itself.`);
+    if (op.inside !== undefined && !holder) skipped.push(`No container with id ${op.inside}; the new shape was placed outside.`);
+    if (!anchor && !holder && op.id !== undefined) {
+      // Look ahead: the connector that will join this shape to one already on the page.
+      for (const later of operations.slice(index + 1)) {
+        if (later.op !== "add_edge") continue;
+        const mine = later.to === op.id ? "to" : later.from === op.id ? "from" : undefined;
+        const other = mine && findNode(mine === "to" ? later.from : later.to);
+        if (!other) continue;
+        anchor = other;
+        side ??= mine === "to" ? forward : backward;
+        break;
+      }
+    }
+    if (!anchor && !holder) return { x: Math.round(columnX), y: Math.round(nextY) };
+    if (anchor && !holder) {
+      const outer = parents.get(anchor.id);
+      holder = outer !== undefined ? nodes.find((n) => n.id === outer) : undefined;
+    }
+    const skip = new Set(holder ? [holder.id, ...ancestors(holder.id, parents)] : []);
+    if (!anchor && holder) {
+      // Inside a container: after the last shape in it, or at its top-left.
+      const kids = nodes.filter((n) => parents.get(n.id) === holder!.id);
+      if (kids.length === 0) return { x: holder.x + 24, y: holder.y + titleRoom(holder), container: holder.id };
+      anchor = kids.reduce((last, n) => (flow === "right" ? (n.x > last.x || (n.x === last.x && n.y > last.y) ? n : last) : n.y > last.y || (n.y === last.y && n.x > last.x) ? n : last));
+    }
+    const obstacles = nodes.filter((n) => !skip.has(n.id)).map(boxOf);
+    const bounds = holder
+      ? { x0: holder.x + 24, y0: holder.y + titleRoom(holder), x1: holder.x + holder.w - 24, y1: holder.y + holder.h - 24 }
+      : { x0: 0, y0: 0, x1: page.width, y1: page.height };
+    const [x, y] = freeSpot(size, boxOf(anchor!), side ?? forward, obstacles, { gap: GAP, grid: GRID, bounds });
+    return holder ? { x, y, container: holder.id } : { x, y };
+  };
+
+  operations.forEach((op, index) => {
+    applyOne(op, index);
     // Only now: within one operation, its own shapes go exactly where it puts them.
     for (const id of placedBy(op)) pending.set(id, (pending.get(id) ?? 1) - 1);
-  }
-  function applyOne(op: AiOperation): void {
+  });
+  function applyOne(op: AiOperation, index: number): void {
     switch (op.op) {
       case "add_node": {
         const def = lookup(op.shape);
@@ -526,28 +911,143 @@ export function applyOperations(
         }
         const w = op.w ?? def.w;
         const h = op.h ?? def.h;
-        const style: NodeStyle = { ...DEFAULT_STYLE, ...def.style };
-        if (def.type !== "image" && def.type !== "text") {
-          if (op.fill) style.fill = op.fill;
-          if (op.stroke) style.stroke = op.stroke;
-        }
-        const node: DiagramNode = {
+        let node: DiagramNode = {
           id: newId(),
           type: def.type,
           name: def.name,
-          x: Math.round(op.x ?? columnX),
-          y: Math.round(op.y ?? nextY),
+          x: 0,
+          y: 0,
           w,
           h,
           angle: 0,
           text: op.text ?? def.text ?? "",
-          style,
+          style: { ...DEFAULT_STYLE, ...def.style },
         };
         if (def.image) node.image = { dataUrl: def.image };
+        node = paint(node, op, []);
+        const spot = position({ w, h }, op, index);
+        node.x = spot.x;
+        node.y = spot.y;
         nextY = Math.max(nextY, node.y + h + 48);
         if (op.id) alias.set(op.id, node.id);
         nodes.push(node);
-        changes.push({ kind: "add", text: `Add ${label(node)}` });
+        const grown = spot.container !== undefined ? growAround(spot.container, boxOf(node)) : [];
+        changes.push({ kind: "add", text: `Add ${label(node)}${grown.length > 0 ? `, growing ${grown.join(" and ")} to make room` : ""}` });
+        break;
+      }
+      case "insert": {
+        const def = lookup(op.shape);
+        if (!def) {
+          skipped.push(`Unknown shape “${op.shape}”.`);
+          break;
+        }
+        let a = findNode(op.from);
+        let b = findNode(op.to);
+        if (!a || !b || a === b) {
+          skipped.push(`Insert between ${op.from} and ${op.to}: shape not found.`);
+          break;
+        }
+        const page0 = current();
+        let link = edges.find((e) => endNode(page0, e.from) === a!.id && endNode(page0, e.to) === b!.id);
+        if (!link) {
+          // The connector runs the other way: insert along it.
+          link = edges.find((e) => endNode(page0, e.from) === b!.id && endNode(page0, e.to) === a!.id);
+          if (link) [a, b] = [b, a];
+        }
+        const { w, h } = def;
+        const ab = boxOf(a);
+        const bb = boxOf(b);
+        const vertical = Math.abs(bb.y0 + bb.y1 - ab.y0 - ab.y1) >= Math.abs(bb.x0 + bb.x1 - ab.x0 - ab.x1);
+        const onward = vertical ? bb.y0 + bb.y1 > ab.y0 + ab.y1 : bb.x0 + bb.x1 > ab.x0 + ab.x1;
+        let moved = 0;
+        let x: number;
+        let y: number;
+        if (onward) {
+          const room = vertical ? bb.y0 - ab.y1 : bb.x0 - ab.x1;
+          const needed = (vertical ? h : w) + 2 * GAP;
+          if (room < needed) {
+            const line = vertical ? Math.max((ab.y1 + bb.y0) / 2, ab.y0 + 1) : Math.max((ab.x1 + bb.x0) / 2, ab.x0 + 1);
+            moved = makeRoom(vertical, line, Math.ceil((needed - room) / GRID) * GRID);
+          }
+          const a2 = boxOf(nodes.find((n) => n.id === a!.id)!);
+          const b2 = boxOf(nodes.find((n) => n.id === b!.id)!);
+          // Centred across the flow on the shapes it joins; along it, an equal space either side, on the grid from the first shape.
+          const centre = (p: Box) => (vertical ? (p.x0 + p.x1) / 2 : (p.y0 + p.y1) / 2);
+          const across = Math.abs(centre(a2) - centre(b2)) < 1 ? centre(a2) : snapToGrid((centre(a2) + centre(b2)) / 2);
+          const space = vertical ? b2.y0 - a2.y1 : b2.x0 - a2.x1;
+          const lead = Math.max(0, Math.floor((space - (vertical ? h : w)) / 2 / GRID) * GRID);
+          x = Math.round(vertical ? across - w / 2 : a2.x1 + lead);
+          y = Math.round(vertical ? a2.y1 + lead : across - h / 2);
+        } else {
+          // A connector that runs back, such as a loop: free room beside it, nothing moves.
+          const side: Side = vertical ? "above" : "left";
+          [x, y] = freeSpot({ w, h }, ab, side, nodes.map(boxOf), { gap: GAP, grid: GRID, bounds: { x0: 0, y0: 0, x1: page.width, y1: page.height } });
+        }
+        let node: DiagramNode = { id: newId(), type: def.type, name: def.name, x, y, w, h, angle: 0, text: op.text ?? def.text ?? "", style: { ...DEFAULT_STYLE, ...def.style } };
+        if (def.image) node.image = { dataUrl: def.image };
+        node = paint(node, op, []);
+        nodes.push(node);
+        if (op.id) alias.set(op.id, node.id);
+        if (link) {
+          // The connector keeps its label and look on the first part; the second part is new.
+          const rest: DiagramEdge = { ...link, id: newId("e"), from: { node: node.id }, text: "" };
+          edges = edges.map((e) => (e.id === link!.id ? { ...e, to: { node: node.id } } : e));
+          edges.push(rest);
+        } else {
+          edges.push({ ...DEFAULT_EDGE, id: newId("e"), from: { node: a.id }, to: { node: node.id } }, { ...DEFAULT_EDGE, id: newId("e"), from: { node: node.id }, to: { node: b.id } });
+        }
+        const made = moved > 0 ? `, moving ${moved} shape${moved === 1 ? "" : "s"} ${vertical ? "down" : "right"} to make room` : "";
+        changes.push({ kind: "add", text: `Insert ${label(node)} between ${quote(a.text || a.name)} and ${quote(b.text || b.name)}${made}` });
+        break;
+      }
+      case "layout": {
+        const parents = containers(current());
+        const group: DiagramNode[] = [];
+        if (op.ids) {
+          for (const id of op.ids) {
+            const n = findNode(id);
+            if (!n) {
+              if (!removed.has(real(id))) skipped.push(`No shape with id ${id}.`);
+            } else if (!group.includes(n)) group.push(n);
+          }
+        } else {
+          // The whole page: every shape that is not inside a container; containers move with what is in them.
+          for (const n of nodes) if (!parents.has(n.id) && n.type !== "text") group.push(n);
+        }
+        if (group.length < 2) break;
+        const ids = new Set(group.map((n) => n.id));
+        // A connector to a shape inside a container counts as one to the container.
+        const top = (id: string | undefined) => {
+          let at = id;
+          while (at !== undefined && !ids.has(at)) at = parents.get(at);
+          return at;
+        };
+        const page0 = current();
+        const links: [string, string][] = [];
+        for (const e of edges) {
+          const from = top(endNode(page0, e.from));
+          const to = top(endNode(page0, e.to));
+          if (from !== undefined && to !== undefined && from !== to) links.push([from, to]);
+        }
+        const direction = op.direction ?? flow;
+        const gap = op.gap ?? GAP;
+        const targets = layeredLayout(group, links, {
+          direction,
+          gap,
+          rankGap: gap + 24,
+          grid: GRID,
+          origin: [snapToGrid(Math.min(...group.map((n) => n.x))), snapToGrid(Math.min(...group.map((n) => n.y)))],
+        });
+        const snap = snapshot();
+        let count = 0;
+        for (const n of group) {
+          const target = targets.get(n.id);
+          const now = nodes.find((x) => x.id === n.id);
+          if (!target || !now || (target[0] === now.x && target[1] === now.y)) continue;
+          place(now, { ...now, x: target[0], y: target[1] }, snap);
+          count++;
+        }
+        if (count > 0) changes.push({ kind: "change", text: `Lay out ${count} shape${count === 1 ? "" : "s"} ${direction === "down" ? "top to bottom" : "left to right"} along their connectors` });
         break;
       }
       case "update_node": {
@@ -556,14 +1056,24 @@ export function applyOperations(
           skipped.push(`No shape with id ${op.id}.`);
           break;
         }
-        const next: DiagramNode = { ...node, style: { ...node.style } };
+        let next: DiagramNode = { ...node, style: { ...node.style } };
         const what: string[] = [];
         if (op.shape) {
           const def = lookup(op.shape);
           if (def) {
+            const bodyless = (type: string) => type === "image" || type === "text";
+            // A picture and a box are sized and coloured differently: switching between them starts from the catalogue's own.
+            const kindChanges = bodyless(def.type) !== bodyless(node.type) || (def.type === "image") !== (node.type === "image");
             next.type = def.type;
             next.name = def.name;
-            next.style = { ...next.style, ...def.style };
+            next.style = kindChanges ? { ...next.style, fill: DEFAULT_STYLE.fill, stroke: DEFAULT_STYLE.stroke, ...def.style } : { ...next.style, ...def.style };
+            if (kindChanges && op.w === undefined && op.h === undefined) {
+              // Keep the centre where it was.
+              next.x = Math.round(node.x + (node.w - def.w) / 2);
+              next.y = Math.round(node.y + (node.h - def.h) / 2);
+              next.w = def.w;
+              next.h = def.h;
+            }
             if (def.image) next.image = { dataUrl: def.image };
             else delete next.image;
             delete next.path;
@@ -582,13 +1092,22 @@ export function applyOperations(
         if (op.h !== undefined) next.h = op.h;
         if (moved) what.push("position");
         if (resized) what.push("size");
-        if (next.type !== "image" && next.type !== "text") {
-          if (op.fill && op.fill !== node.style.fill) (next.style.fill = op.fill), delete next.style.gradient, what.push("fill");
-          if (op.stroke && op.stroke !== node.style.stroke) (next.style.stroke = op.stroke), what.push("line colour");
+        if (op.angle !== undefined) {
+          const angle = ((Math.round(op.angle) % 360) + 360) % 360;
+          if (angle !== node.angle) (next.angle = angle), what.push("rotation");
         }
+        next = paint(next, op, what);
+        const at = nodes.findIndex((n) => n.id === node.id);
+        const reorder = op.order === "front" ? at !== nodes.length - 1 : op.order === "back" ? at !== 0 : false;
+        if (reorder) what.push(op.order === "front" ? "brought to the front" : "sent to the back");
         if (what.length === 0) break;
         const carried = place(node, next);
         if (carried > 0) what.push(`with the ${carried} shape${carried === 1 ? "" : "s"} inside`);
+        if (reorder) {
+          const moving = nodes.find((n) => n.id === node.id)!;
+          const rest = nodes.filter((n) => n.id !== node.id);
+          nodes = op.order === "front" ? [...rest, moving] : [moving, ...rest];
+        }
         changes.push({ kind: "change", text: `Change ${label(node)}: ${what.join(", ")}` });
         break;
       }
@@ -662,22 +1181,25 @@ export function applyOperations(
           skipped.push(`Connector from ${op.from} to ${op.to}: shape not found.`);
           break;
         }
-        const edge: DiagramEdge = { ...DEFAULT_EDGE, id: newId("e"), from: { node: a.id }, to: { node: b.id } };
-        if (op.text !== undefined) edge.text = op.text;
-        if (op.dash) edge.dash = op.dash;
-        if (op.routing) edge.routing = op.routing;
+        const page0 = current();
+        const twin = edges.find((e) => endNode(page0, e.from) === a.id && endNode(page0, e.to) === b.id && e.text === (op.text ?? ""));
+        if (twin) {
+          skipped.push(`${quote(a.text || a.name)} → ${quote(b.text || b.name)} is already connected (connector ${twin.id}).`);
+          if (op.id) alias.set(op.id, twin.id);
+          break;
+        }
+        const edge: DiagramEdge = paintEdge({ ...DEFAULT_EDGE, id: newId("e"), from: { node: a.id }, to: { node: b.id } }, op, []);
         if (op.id) alias.set(op.id, edge.id);
         edges.push(edge);
         changes.push({ kind: "add", text: `Connect ${quote(a.text || a.name)} → ${quote(b.text || b.name)}${edge.text ? `, labelled ${quote(edge.text)}` : ""}` });
         break;
       }
       case "update_edge": {
-        const edge = edges.find((e) => e.id === real(op.id));
+        const edge = findEdge(op.id);
         if (!edge) {
           skipped.push(`No connector with id ${op.id}.`);
           break;
         }
-        const next: DiagramEdge = { ...edge };
         const what: string[] = [];
         const end = (id: string | undefined): EdgeEnd | undefined => {
           if (id === undefined) return undefined;
@@ -687,11 +1209,9 @@ export function applyOperations(
         };
         const from = end(op.from);
         const to = end(op.to);
-        if (from) (next.from = from), what.push("start");
-        if (to) (next.to = to), what.push("end");
-        if (op.text !== undefined && op.text !== edge.text) (next.text = op.text), what.push(`label to ${quote(op.text)}`);
-        if (op.dash && op.dash !== edge.dash) (next.dash = op.dash), what.push(op.dash);
-        if (op.routing && op.routing !== edge.routing) (next.routing = op.routing), what.push(op.routing);
+        const next = paintEdge(edge, op, what);
+        if (to) (next.to = to), what.unshift("end");
+        if (from) (next.from = from), what.unshift("start");
         if (what.length === 0) break;
         edges = edges.map((e) => (e.id === edge.id ? next : e));
         changes.push({ kind: "change", text: `Change connector ${quote(edge.text)}: ${what.join(", ")}` });
@@ -699,8 +1219,8 @@ export function applyOperations(
       }
       case "delete": {
         const node = findNode(op.id);
-        const id = node?.id ?? real(op.id);
-        const edge = node ? undefined : edges.find((e) => e.id === id);
+        const edge = node ? undefined : findEdge(op.id);
+        const id = node?.id ?? edge?.id ?? real(op.id);
         if (!node && !edge) {
           if (!removed.has(id)) skipped.push(`Nothing with id ${op.id} to delete.`);
           break;
@@ -735,6 +1255,20 @@ export function applyOperations(
       }
     }
   }
+  // A container made in this answer goes behind what it holds, or its fill would hide it.
+  const before = new Set(page.nodes.map((n) => n.id));
+  const made = nodes.filter((n) => !before.has(n.id)).map((n) => n.id);
+  if (made.length > 0) {
+    const parents = containers(current());
+    nodes = [...nodes];
+    for (const id of made) {
+      const kids = [...parents].filter(([, p]) => p === id).map(([child]) => nodes.findIndex((n) => n.id === child));
+      const at = nodes.findIndex((n) => n.id === id);
+      if (kids.length === 0 || at < Math.min(...kids)) continue;
+      const [moving] = nodes.splice(at, 1);
+      nodes.splice(Math.min(...kids), 0, moving!);
+    }
+  }
   const result: DiagramPage = { ...page, nodes, edges };
   if (comments) result.comments = comments;
   return { page: changes.length > 0 ? result : page, changes, skipped };
@@ -751,6 +1285,16 @@ export function describePage(page: DiagramPage): string {
       const text = n.text.length > DESCRIBE_TEXT ? `${n.text.slice(0, DESCRIBE_TEXT - 1)}…` : n.text;
       const node: Record<string, unknown> = { id: n.id, shape: n.name, text, x: r(n.x), y: r(n.y), w: r(n.w), h: r(n.h) };
       if (n.angle) node["angle"] = r(n.angle);
+      // Only what differs from the defaults, so the model can match the look without the page growing much.
+      const s = n.style;
+      if (n.type !== "image" && n.type !== "text") {
+        if (s.fill !== DEFAULT_STYLE.fill) node["fill"] = s.fill;
+        if (s.stroke !== DEFAULT_STYLE.stroke) node["stroke"] = s.stroke;
+        if (s.dash !== "solid") node["dash"] = s.dash;
+      }
+      if (s.textColor !== DEFAULT_STYLE.textColor) node["text_color"] = s.textColor;
+      if (s.fontSize !== DEFAULT_STYLE.fontSize) node["font_size"] = r(s.fontSize);
+      if (s.bold) node["bold"] = true;
       const inside = parents.get(n.id);
       if (inside) node["inside"] = inside;
       const contains = [...parents].filter(([, p]) => p === n.id).map(([child]) => child);
@@ -763,6 +1307,9 @@ export function describePage(page: DiagramPage): string {
       const edge: Record<string, unknown> = { id: e.id, from: end(e.from), to: end(e.to) };
       if (e.text) edge["text"] = e.text;
       if (e.dash !== "solid") edge["dash"] = e.dash;
+      if (e.routing !== DEFAULT_EDGE.routing) edge["routing"] = e.routing;
+      if (e.stroke !== DEFAULT_EDGE.stroke) edge["stroke"] = e.stroke;
+      if (e.startArrow !== DEFAULT_EDGE.startArrow || e.endArrow !== DEFAULT_EDGE.endArrow) edge["arrows"] = e.startArrow ? (e.endArrow ? "both" : "start") : e.endArrow ? "end" : "none";
       return edge;
     }),
   });
@@ -779,18 +1326,22 @@ export function systemPrompt(catalogue: string): string {
     "Put the reply first and keep it to a few sentences. Answers have a length limit, so keep operations compact: list only what changes, and only the fields that change.",
     "",
     "Leave operations empty when the person only asks a question or wants a review. Otherwise list the changes:",
-    '- {"op":"add_node","id":"new1","shape":"<shape key>","text":"...","x":240,"y":120}  (optional: w, h, fill, stroke as #rrggbb)',
-    '- {"op":"update_node","id":"<node id>", ...any of: text, x, y, w, h, fill, stroke, shape}',
-    '- {"op":"add_edge","from":"<node id>","to":"<node id>","text":"...","dash":"solid|dashed|dotted","routing":"orthogonal|straight"}',
-    '- {"op":"update_edge","id":"<edge id>", ...any of: from, to, text, dash, routing}',
+    '- {"op":"add_node","id":"new1","shape":"<shape key>","text":"...","near":"<node id>","side":"below|right|above|left"}',
+    '  Place a new node with "near" and "side", or "inside":"<container id>", and the editor finds free room there and grows the container if needed. Without either, a node that a later add_edge in the same answer connects to a shape already on the page is placed next to that shape. Give "x" and "y" only for an exact spot. Optional: w, h and style.',
+    '- {"op":"insert","from":"<node id>","to":"<node id>","shape":"<shape key>","text":"...","id":"new2"}  (puts a new step on the connector between two shapes: rewires the connector through it and moves the shapes after it to make room. Use it to add a step between two steps.)',
+    '- {"op":"update_node","id":"<node id>", ...any of: text, x, y, w, h, angle, shape, order ("front" or "back"), style}',
+    '- {"op":"add_edge","from":"<node id>","to":"<node id>","text":"..."}  (optional: dash solid|dashed|dotted, routing orthogonal|straight, stroke, line_width, arrows end|start|both|none; network links usually have arrows "none")',
+    '- {"op":"update_edge","id":"<edge id>", ...any of: from, to, text, dash, routing, stroke, line_width, arrows}',
     '- {"op":"delete","id":"<node or edge id>"}  (optional: "keep_contents": true)',
     '- {"op":"move","items":[["<node id>",x,y],["<node id>",x,y], ...]}  (new top-left corners for many shapes at once)',
+    'Style, on add_node, insert and update_node: fill, stroke, text_color as "#rrggbb"; font_size and line_width in pixels; bold, italic true or false; dash solid|dashed|dotted for the outline.',
     "Layout tools. Prefer these to working out coordinates yourself; the editor computes exact, aligned positions:",
+    '- {"op":"layout","direction":"down|right"}  (lays a connected diagram out automatically along its connectors: ranks in flow order, few crossings, no overlaps. Without "ids" it lays out every shape that is not inside a container, carrying containers with their contents; with "ids" only those shapes. Optional gap. Best for "tidy up", "make it left to right", or after adding many shapes.)',
     '- {"op":"arrange","ids":["<id>", ...],"layout":"row|column|grid"}  (in the order given; optional: x, y for the first corner, gap in pixels (default 48), columns for a grid)',
     '- {"op":"align","ids":["<id>", ...],"edge":"left|center|right|top|middle|bottom"}',
     '- {"op":"distribute","ids":["<id>", ...],"axis":"horizontal|vertical"}  (equal gaps between the first and last shape)',
     '- {"op":"fit","id":"<container id>"}  (resize a container around what is inside it; optional padding, default 24; use it after arranging its contents)',
-    "Operations run in order, so arrange the contents first, then fit their container, then move or arrange the containers.",
+    "Operations run in order, so lay out or arrange the contents first, then fit their container, then lay out or arrange the containers.",
     "",
     "How the page fits together:",
     '- A node with "contains" is a container (a zone, frame, group box, swimlane, rack, site...). The listed nodes sit inside it; each of them has "inside" naming its container. Containers can be nested.',
@@ -803,13 +1354,14 @@ export function systemPrompt(catalogue: string): string {
     "Before answering, work out what the person means for the diagram as a whole, not only the one item named:",
     '- "The outer box", "the group", "the zone around X" mean the container of X: follow "inside". "Everything in X" means the nodes in its "contains", at any depth.',
     "- When you remove a step from the middle of a flow, connect the step before it to the step after it, so the flow is not left broken, unless the person wants the flow cut.",
-    "- When you add a node inside a container, place it within the container's box; grow the container if there is no room.",
-    "- When you add a step to a flow, connect it, and move the shapes below it down if it would overlap them.",
-    "- Keep the existing look: reuse the shape kind, size and colours of similar nodes already on the page.",
+    '- When you add a node inside a container, use "inside" so it is placed within the container\'s box.',
+    "- When you add a step between two connected steps, use insert. When you add a step at the end of a flow, use near and connect it.",
+    "- Keep the existing look: reuse the shape kind, size and colours of similar nodes already on the page. Nodes list fill, stroke, text_color, font_size and bold only when they differ from the defaults (white fill, dark grey #232a31 line and text, 14 px); connectors list routing, stroke and arrows only when they are not orthogonal, grey #6b7580 and one arrow at the end.",
+    '- "Selected ids" are the shapes the person has selected; "this", "these" and "the selection" usually mean them.',
     "- Do everything the request needs in one answer. In the reply, say briefly what you changed, including anything removed along with what was asked.",
     "",
     'Give new nodes an id of your own such as "new1" so later operations can refer to them. Use only ids from the page or ids you created.',
-    "Lay shapes out clearly: keep at least 48 pixels between shapes, align them on the grid, keep them inside the page, and do not put a shape on top of another. Flowcharts run top to bottom.",
+    "Lay shapes out clearly: keep at least 48 pixels between shapes, align them on the grid, keep them inside the page, and do not put a shape on top of another. Flowcharts run top to bottom. A container you add goes behind what is inside it.",
     "Use only these shape keys:",
     catalogue,
     "",
@@ -845,6 +1397,25 @@ export function commentsRequest(page: DiagramPage, comments: DiagramComment[]): 
     text: sendable.length > 0 ? `Please make the changes asked for in these review comments on the diagram:\n${lines.join("\n")}` : "",
     ids: sendable.map((c) => c.id),
   };
+}
+
+/**
+ * The request that sends problems with an answer back to the model, before
+ * anything is applied, so it can correct them. Saying exactly what failed
+ * and what is allowed helps models far more than asking again.
+ */
+export function repairRequest(problems: string[]): string {
+  return [
+    "Some operations in your answer could not be used, so nothing on the page has changed yet:",
+    ...problems.slice(0, 30).map((p) => `- ${p}`),
+    problems.length > 30 ? `- and ${problems.length - 30} more` : "",
+    "",
+    "Answer again with the complete corrected JSON: every operation the request needs, not only the fixes.",
+    'Use only node and connector ids that are on the page or that you create earlier in the same answer (such as "new1"), only operations from the system message, and only shape keys from its list.',
+    "If something cannot be done, leave it out and say so in the reply.",
+  ]
+    .filter((line, i, all) => line !== "" || all[i - 1] !== "")
+    .join("\n");
 }
 
 /** A shape as named in a check finding. */
@@ -910,7 +1481,7 @@ export function newLayoutIssues(before: DiagramPage, after: DiagramPage): string
 }
 
 /** The request that asks the model to check its own applied changes. */
-export function reviewRequest(request: string, changes: AiChange[], before: DiagramPage, after: DiagramPage): string {
+export function reviewRequest(request: string, changes: AiChange[], before: DiagramPage, after: DiagramPage, skipped: string[] = []): string {
   const issues = newLayoutIssues(before, after);
   return [
     `You just changed the page for this request: ${request.length > 1000 ? `${request.slice(0, 999)}…` : request}`,
@@ -919,6 +1490,7 @@ export function reviewRequest(request: string, changes: AiChange[], before: Diag
     ...changes.slice(0, 60).map((c) => `- ${c.text}`),
     changes.length > 60 ? `- and ${changes.length - 60} more` : "",
     "",
+    ...(skipped.length > 0 ? ["These parts of your answer could not be applied, so the request may not be complete:", ...skipped.slice(0, 20).map((s) => `- ${s}`), ""] : []),
     "The page now:",
     describePage(after),
     "",
