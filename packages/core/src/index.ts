@@ -24,3 +24,4 @@ export { GEOMETRIES, flatten, nodeOutline, pathData } from "./editor/library.js"
 export * from "./editor/routing.js";
 export { writeVsdx, type WriteOptions } from "./editor/write.js";
 export { importVsdx } from "./editor/import.js";
+export * from "./editor/ai.js";

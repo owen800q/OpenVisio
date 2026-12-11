@@ -72,6 +72,26 @@ export interface DiagramEdge {
   endArrow: boolean;
 }
 
+/** A review comment pinned to the page. */
+export interface DiagramComment {
+  id: string;
+  /** Number shown on the pin. */
+  n: number;
+  /** "ai" comments may be sent to the AI agent; "note" comments never are. */
+  kind: "ai" | "note";
+  text: string;
+  /** Position: an offset from the target node's corner, or a page point without a target. */
+  x: number;
+  y: number;
+  /** Id of the node the pin is attached to. */
+  target?: string;
+  resolved: boolean;
+  /** What was done about the comment, e.g. by the AI agent. */
+  reply?: string;
+  /** Milliseconds since 1970. */
+  created: number;
+}
+
 export interface DiagramPage {
   id: string;
   name: string;
@@ -80,6 +100,7 @@ export interface DiagramPage {
   /** Drawing order: later entries are in front. */
   nodes: DiagramNode[];
   edges: DiagramEdge[];
+  comments?: DiagramComment[];
 }
 
 export interface Diagram {
@@ -150,7 +171,23 @@ export function removeItems(page: DiagramPage, ids: ReadonlySet<string>): Diagra
       !(isNodeEnd(e.from) && ids.has(e.from.node)) &&
       !(isNodeEnd(e.to) && ids.has(e.to.node)),
   );
-  return { ...page, nodes, edges };
+  const next: DiagramPage = { ...page, nodes, edges };
+  if (page.comments) {
+    // Comments outlive the shape they were pinned to; they stay where they were.
+    next.comments = page.comments.map((c) => {
+      const node = c.target !== undefined && ids.has(c.target) ? page.nodes.find((n) => n.id === c.target) : undefined;
+      if (!node) return c;
+      const { target: _target, ...rest } = c;
+      return { ...rest, x: node.x + c.x, y: node.y + c.y };
+    });
+  }
+  return next;
+}
+
+/** Where a comment's pin sits on the page. */
+export function commentPosition(page: DiagramPage, comment: DiagramComment): [number, number] {
+  const node = comment.target !== undefined ? page.nodes.find((n) => n.id === comment.target) : undefined;
+  return node ? [node.x + comment.x, node.y + comment.y] : [comment.x, comment.y];
 }
 
 /** Copy nodes, and the edges that run between them, with fresh ids and an offset. */
