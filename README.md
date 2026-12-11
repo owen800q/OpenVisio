@@ -51,13 +51,14 @@ OpenVisio 0.1.0 is running.
   From other computers:  http://<this computer's name or IP>:8080
 ```
 
-Copy `target/release/openvisio` (`openvisio.exe` on Windows) to any machine; it needs no other files.
+Copy `target/release/openvisio` (`openvisio.exe` on Windows) to any machine; it needs no other files. On Windows, double-click `openvisio.exe`: it opens the app in your browser and keeps serving until you close its window.
 
 | Option | Environment variable | Default | Meaning |
 | --- | --- | --- | --- |
 | `--host` | `OPENVISIO_HOST` | `0.0.0.0` | Address to listen on. Use `127.0.0.1` to serve this computer only. |
 | `--port`, `-p` | `OPENVISIO_PORT` | `8080` | Port to listen on. |
 
+| `--no-open` | `OPENVISIO_NO_OPEN` | off | Windows only: do not open the app in the browser when the server starts. |
 | `--ai-url` | `OPENVISIO_AI_URL` | off | Base URL of an OpenAI-compatible API. Turns on the AI relay (see below). |
 | | `OPENVISIO_AI_KEY` | none | API key the relay adds to every request. |
 | `--ai-model` | `OPENVISIO_AI_MODEL` | none | Model the app suggests when it uses the relay. |

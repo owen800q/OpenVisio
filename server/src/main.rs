@@ -40,6 +40,11 @@ struct Args {
     #[arg(long, short, env = "OPENVISIO_PORT", default_value_t = 8080)]
     port: u16,
 
+    /// Do not open the app in the browser at start-up. Only Windows opens it;
+    /// on other systems the server never does.
+    #[arg(long, env = "OPENVISIO_NO_OPEN")]
+    no_open: bool,
+
     /// Base URL of an OpenAI-compatible API, for example https://api.openai.com/v1.
     /// Turns on the AI relay: the app can send its AI requests through this
     /// server to that API, and nowhere else.
@@ -226,6 +231,20 @@ fn build_relay(args: &Args) -> Option<Relay> {
     })
 }
 
+/// Open the app in the default browser. People start the Windows program by
+/// double-clicking it, and then expect to see the app, not a console window.
+#[cfg(windows)]
+fn open_browser(url: &str) {
+    // `start` takes the first quoted argument as a window title, hence the empty one.
+    let started = std::process::Command::new("cmd").args(["/C", "start", "", url]).spawn();
+    if started.is_err() {
+        println!("Could not open the browser; open {url} yourself.");
+    }
+}
+
+#[cfg(not(windows))]
+fn open_browser(_url: &str) {}
+
 async fn shutdown() {
     let _ = tokio::signal::ctrl_c().await;
 }
@@ -257,6 +276,15 @@ async fn main() {
         );
     }
     println!("Press Ctrl+C to stop.");
+
+    if !args.no_open {
+        let local = if args.host.is_unspecified() || args.host.is_loopback() {
+            format!("http://localhost:{}", args.port)
+        } else {
+            format!("http://{address}")
+        };
+        open_browser(&local);
+    }
 
     let state = Arc::new(AppState { relay, model: args.ai_model.clone() });
     let app = Router::new()
