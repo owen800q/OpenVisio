@@ -40,7 +40,7 @@ export type AiOperation =
   | { op: "update_node"; id: string; shape?: string; text?: string; x?: number; y?: number; w?: number; h?: number; fill?: string; stroke?: string }
   | { op: "add_edge"; id?: string; from: string; to: string; text?: string; dash?: Dash; routing?: Routing }
   | { op: "update_edge"; id: string; from?: string; to?: string; text?: string; dash?: Dash; routing?: Routing }
-  | { op: "delete"; id: string };
+  | { op: "delete"; id: string; keep_contents?: boolean };
 
 export interface AiReply {
   reply: string;
@@ -110,7 +110,7 @@ function readOperation(raw: unknown): AiOperation | undefined {
     case "update_edge":
       return id ? compact({ op: "update_edge" as const, id, from, to, ...line }) : undefined;
     case "delete":
-      return id ? { op: "delete", id } : undefined;
+      return id ? (o["keep_contents"] === true ? { op: "delete", id, keep_contents: true } : { op: "delete", id }) : undefined;
     default:
       return undefined;
   }
@@ -156,6 +156,92 @@ export function parseAiReply(content: string): AiReply {
   return { reply, operations };
 }
 
+
+interface Box {
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+}
+
+/** The page-space bounding box of a node, rotation included. */
+function boxOf(n: DiagramNode): Box {
+  if (!n.angle) return { x0: n.x, y0: n.y, x1: n.x + n.w, y1: n.y + n.h };
+  const cx = n.x + n.w / 2;
+  const cy = n.y + n.h / 2;
+  const a = (n.angle * Math.PI) / 180;
+  const c = Math.abs(Math.cos(a));
+  const s = Math.abs(Math.sin(a));
+  const hw = (n.w * c + n.h * s) / 2;
+  const hh = (n.w * s + n.h * c) / 2;
+  return { x0: cx - hw, y0: cy - hh, x1: cx + hw, y1: cy + hh };
+}
+
+const area = (b: Box) => (b.x1 - b.x0) * (b.y1 - b.y0);
+/** Slack, in pixels, for shapes drawn flush with a container's edge. */
+const INSIDE_SLACK = 2;
+/** How close a loose connector end must be to a shape to count as attached to it. */
+const TOUCH_SLACK = 8;
+
+function within(inner: Box, outer: Box, slack: number): boolean {
+  return inner.x0 >= outer.x0 - slack && inner.y0 >= outer.y0 - slack && inner.x1 <= outer.x1 + slack && inner.y1 <= outer.y1 + slack;
+}
+
+/**
+ * Which shape each shape sits inside. The model has no groups: a shape is
+ * inside another when its box lies within the other's, and the other is
+ * larger. Its container is the smallest such shape. Text-only shapes are
+ * never containers.
+ */
+export function containers(page: DiagramPage): Map<string, string> {
+  const boxes = page.nodes.map((n) => ({ node: n, box: boxOf(n) }));
+  const parent = new Map<string, string>();
+  for (const inner of boxes) {
+    let best: { node: DiagramNode; box: Box } | undefined;
+    for (const outer of boxes) {
+      if (outer === inner || outer.node.type === "text") continue;
+      if (area(outer.box) <= area(inner.box) * 1.05) continue;
+      if (!within(inner.box, outer.box, INSIDE_SLACK)) continue;
+      if (!best || area(outer.box) < area(best.box)) best = outer;
+    }
+    if (best) parent.set(inner.node.id, best.node.id);
+  }
+  return parent;
+}
+
+/** Every shape inside a shape, at any depth. */
+export function contentsOf(page: DiagramPage, id: string, parents = containers(page)): string[] {
+  const found: string[] = [];
+  const queue = [id];
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    for (const [child, p] of parents) {
+      if (p === current && child !== id && !found.includes(child)) {
+        found.push(child);
+        queue.push(child);
+      }
+    }
+  }
+  return found;
+}
+
+/** The smallest shape a loose point is on or inside, if any. */
+function nodeAt(page: DiagramPage, x: number, y: number, slack: number): DiagramNode | undefined {
+  let best: { node: DiagramNode; size: number } | undefined;
+  for (const node of page.nodes) {
+    const b = boxOf(node);
+    if (x < b.x0 - slack || x > b.x1 + slack || y < b.y0 - slack || y > b.y1 + slack) continue;
+    const size = area(b);
+    if (!best || size < best.size) best = { node, size };
+  }
+  return best?.node;
+}
+
+/** The shape a connector end belongs to: the one it is glued to, or the one a loose end touches. */
+function endNode(page: DiagramPage, end: EdgeEnd): string | undefined {
+  return "node" in end ? end.node : nodeAt(page, end.x, end.y, TOUCH_SLACK)?.id;
+}
+
 function quote(text: string): string {
   const clean = text.replace(/\s+/g, " ").trim();
   return clean ? `“${clean.length > 40 ? `${clean.slice(0, 39)}…` : clean}”` : "(no text)";
@@ -178,6 +264,8 @@ export function applyOperations(
   /** Ids the model made up for new items, mapped to real ones. */
   const alias = new Map<string, string>();
   const real = (id: string) => alias.get(id) ?? id;
+  /** Items already removed, e.g. along with their container; deleting them again is not an error. */
+  const removed = new Set<string>();
   const findNode = (id: string) => nodes.find((n) => n.id === real(id));
   const label = (node: DiagramNode) => `${node.name} ${quote(node.text)}`;
 
@@ -256,7 +344,25 @@ export function applyOperations(
           if (op.stroke && op.stroke !== node.style.stroke) (next.style.stroke = op.stroke), what.push("line colour");
         }
         if (what.length === 0) break;
-        nodes = nodes.map((n) => (n.id === node.id ? next : n));
+        // A container carries what is inside it, and the loose connector ends on those shapes.
+        const dx = next.x - node.x;
+        const dy = next.y - node.y;
+        const carried = new Set(moved ? contentsOf({ ...page, nodes, edges }, node.id) : []);
+        if (carried.size > 0) {
+          const current: DiagramPage = { ...page, nodes, edges };
+          const shift = (end: EdgeEnd): EdgeEnd => {
+            if ("node" in end) return end;
+            const owner = endNode(current, end);
+            return owner && (owner === node.id || carried.has(owner)) ? { x: end.x + dx, y: end.y + dy } : end;
+          };
+          edges = edges.map((e) => {
+            const from = shift(e.from);
+            const to = shift(e.to);
+            return from === e.from && to === e.to ? e : { ...e, from, to };
+          });
+          what.push(`with the ${carried.size} shape${carried.size === 1 ? "" : "s"} inside`);
+        }
+        nodes = nodes.map((n) => (n.id === node.id ? next : carried.has(n.id) ? { ...n, x: n.x + dx, y: n.y + dy } : n));
         changes.push({ kind: "change", text: `Change ${label(node)}: ${what.join(", ")}` });
         break;
       }
@@ -307,16 +413,35 @@ export function applyOperations(
         const node = nodes.find((n) => n.id === id);
         const edge = edges.find((e) => e.id === id);
         if (!node && !edge) {
-          skipped.push(`Nothing with id ${op.id} to delete.`);
+          if (!removed.has(id)) skipped.push(`Nothing with id ${op.id} to delete.`);
           break;
         }
         const base: DiagramPage = { ...page, nodes, edges };
         if (comments) base.comments = comments;
-        const after = removeItems(base, new Set([id]));
+        const ids = new Set([id]);
+        if (node && !op.keep_contents) for (const inner of contentsOf(base, node.id)) ids.add(inner);
+        if (node) {
+          // Connectors that are not glued but end on a removed shape go with it too.
+          for (const e of edges) {
+            if ([e.from, e.to].some((end) => !("node" in end) && ids.has(endNode(base, end) ?? ""))) ids.add(e.id);
+          }
+        }
+        const after = removeItems(base, ids);
+        for (const n of nodes) if (!after.nodes.includes(n)) removed.add(n.id);
+        for (const e of edges) if (!after.edges.includes(e)) removed.add(e.id);
+        const shapesGone = nodes.length - after.nodes.length - 1;
+        const linesGone = edges.length - after.edges.length;
         nodes = after.nodes;
         edges = after.edges;
         comments = after.comments;
-        changes.push({ kind: "delete", text: node ? `Delete ${label(node)}` : `Delete connector ${quote(edge?.text ?? "")}` });
+        if (!node) {
+          changes.push({ kind: "delete", text: `Delete connector ${quote(edge?.text ?? "")}` });
+          break;
+        }
+        const extra: string[] = [];
+        if (shapesGone > 0) extra.push(`${shapesGone} shape${shapesGone === 1 ? "" : "s"} inside`);
+        if (linesGone > 0) extra.push(`${linesGone} connector${linesGone === 1 ? "" : "s"}`);
+        changes.push({ kind: "delete", text: `Delete ${label(node)}${extra.length > 0 ? `, with ${extra.join(" and ")}` : ""}` });
         break;
       }
     }
@@ -329,11 +454,21 @@ export function applyOperations(
 /** The page as the model sees it: ids, shapes, text and positions. Comments are never included. */
 export function describePage(page: DiagramPage): string {
   const r = Math.round;
+  const parents = containers(page);
   return JSON.stringify({
     page: { name: page.name, width: page.width, height: page.height },
-    nodes: page.nodes.map((n) => ({ id: n.id, shape: n.name, text: n.text, x: r(n.x), y: r(n.y), w: r(n.w), h: r(n.h) })),
+    nodes: page.nodes.map((n) => {
+      const node: Record<string, unknown> = { id: n.id, shape: n.name, text: n.text, x: r(n.x), y: r(n.y), w: r(n.w), h: r(n.h) };
+      if (n.angle) node["angle"] = r(n.angle);
+      const inside = parents.get(n.id);
+      if (inside) node["inside"] = inside;
+      const contains = [...parents].filter(([, p]) => p === n.id).map(([child]) => child);
+      if (contains.length > 0) node["contains"] = contains;
+      return node;
+    }),
     edges: page.edges.map((e) => {
-      const end = (v: EdgeEnd) => ("node" in v ? v.node : [r(v.x), r(v.y)]);
+      // A loose end that sits on a shape is shown as that shape: to the person it is connected.
+      const end = (v: EdgeEnd) => endNode(page, v) ?? ("node" in v ? v.node : [r(v.x), r(v.y)]);
       const edge: Record<string, unknown> = { id: e.id, from: end(e.from), to: end(e.to) };
       if (e.text) edge["text"] = e.text;
       if (e.dash !== "solid") edge["dash"] = e.dash;
@@ -356,7 +491,21 @@ export function systemPrompt(catalogue: string): string {
     '- {"op":"update_node","id":"<node id>", ...any of: text, x, y, w, h, fill, stroke, shape}',
     '- {"op":"add_edge","from":"<node id>","to":"<node id>","text":"...","dash":"solid|dashed|dotted","routing":"orthogonal|straight"}',
     '- {"op":"update_edge","id":"<edge id>", ...any of: from, to, text, dash, routing}',
-    '- {"op":"delete","id":"<node or edge id>"}',
+    '- {"op":"delete","id":"<node or edge id>"}  (optional: "keep_contents": true)',
+    "",
+    "How the page fits together:",
+    '- A node with "contains" is a container (a zone, frame, group box, swimlane, rack, site...). The listed nodes sit inside it; each of them has "inside" naming its container. Containers can be nested.',
+    "- Deleting a node also deletes every node inside it, at any depth, and every connector attached to any of them. You do not need to list those. Only to remove the frame and keep what is in it, add \"keep_contents\": true.",
+    "- Moving a container (changing x or y) moves everything inside it by the same amount. Do not move the contents yourself as well.",
+    "- Edges list the ids of the nodes they connect.",
+    "",
+    "Before answering, work out what the person means for the diagram as a whole, not only the one item named:",
+    '- "The outer box", "the group", "the zone around X" mean the container of X: follow "inside". "Everything in X" means the nodes in its "contains", at any depth.',
+    "- When you remove a step from the middle of a flow, connect the step before it to the step after it, so the flow is not left broken, unless the person wants the flow cut.",
+    "- When you add a node inside a container, place it within the container's box; grow the container if there is no room.",
+    "- When you add a step to a flow, connect it, and move the shapes below it down if it would overlap them.",
+    "- Keep the existing look: reuse the shape kind, size and colours of similar nodes already on the page.",
+    "- Do everything the request needs in one answer. In the reply, say briefly what you changed, including anything removed along with what was asked.",
     "",
     'Give new nodes an id of your own such as "new1" so later operations can refer to them. Use only ids from the page or ids you created.',
     "Lay shapes out clearly: keep at least 48 pixels between shapes, align them on the grid, keep them inside the page, and do not put a shape on top of another. Flowcharts run top to bottom.",
@@ -373,9 +522,21 @@ export function systemPrompt(catalogue: string): string {
  */
 export function commentsRequest(page: DiagramPage, comments: DiagramComment[]): { text: string; ids: string[] } {
   const sendable = comments.filter((c) => c.kind === "ai" && !c.resolved && c.text.trim() !== "");
+  const parents = containers(page);
+  const describe = (node: DiagramNode) => {
+    const container = parents.get(node.id);
+    const outer = container !== undefined ? page.nodes.find((n) => n.id === container) : undefined;
+    const inside = outer ? `, inside node ${outer.id} (${outer.name} ${quote(outer.text)})` : "";
+    const count = [...parents.values()].filter((p) => p === node.id).length;
+    const holds = count > 0 ? `, which contains ${count} node${count === 1 ? "" : "s"}` : "";
+    return `${node.id} (${node.name} ${quote(node.text)})${inside}${holds}`;
+  };
   const lines = sendable.map((c) => {
     const node = c.target !== undefined ? page.nodes.find((n) => n.id === c.target) : undefined;
-    const where = node ? `on node ${node.id} (${node.name} ${quote(node.text)})` : `at x ${Math.round(c.x)}, y ${Math.round(c.y)}`;
+    const under = node ? undefined : nodeAt(page, c.x, c.y, 0);
+    const where = node
+      ? `on node ${describe(node)}`
+      : `at x ${Math.round(c.x)}, y ${Math.round(c.y)}${under ? `, over node ${describe(under)}` : ""}`;
     return `${c.n}. [${where}] ${c.text.trim()}`;
   });
   return {
