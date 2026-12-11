@@ -81,3 +81,25 @@ export function createNode(def: ShapeDef, cx: number, cy: number): DiagramNode {
   if (def.image) node.image = { dataUrl: def.image };
   return node;
 }
+
+/** Short names the AI agent uses for shapes: "process", "decision", "router", ... */
+const AI_KEYS = new Map<string, ShapeDef>(
+  BUILT_IN.map((def) => [
+    def.type === "image"
+      ? def.key.replace(/^icon-/, "")
+      : def.name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, ""),
+    def,
+  ]),
+);
+
+/** Find a shape by the name the AI agent gave it; a little forgiving about spelling. */
+export function findAiShape(name: string): ShapeDef | undefined {
+  const slug = name.toLowerCase().trim().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+  return AI_KEYS.get(slug) ?? AI_KEYS.get(slug.replace(/^(icon|flow|basic)-/, "")) ?? BUILT_IN.find((d) => d.name.toLowerCase() === name.toLowerCase().trim());
+}
+
+/** The shape list given to the AI agent, grouped by category. */
+export const AI_CATALOGUE: string = CATEGORIES.map((category) => {
+  const keys = [...AI_KEYS].filter(([, def]) => def.category === category).map(([key]) => key);
+  return `${category}: ${keys.join(", ")}`;
+}).join("\n");

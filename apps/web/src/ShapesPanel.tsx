@@ -24,9 +24,11 @@ export interface ShapesPanelProps {
   onRemoveCustom(id: string): void;
   /** Place a shape in the middle of the view. */
   onPlace(key: string): void;
+  /** Shown above the search box. */
+  header?: React.ReactNode;
 }
 
-export function ShapesPanel({ customShapes, onUpload, onRemoveCustom, onPlace }: ShapesPanelProps) {
+export function ShapesPanel({ customShapes, onUpload, onRemoveCustom, onPlace, header }: ShapesPanelProps) {
   const [query, setQuery] = useState("");
   const [category, setCategory] = useState<string | null>(null);
   const [closed, setClosed] = useState<ReadonlySet<string>>(new Set());
@@ -55,6 +57,7 @@ export function ShapesPanel({ customShapes, onUpload, onRemoveCustom, onPlace }:
 
   return (
     <aside className="left">
+      {header}
       <div className="tip">Drag or double-click to place on the page</div>
       <input className="search" type="search" placeholder="Search shapes or category" value={query} onChange={(e) => setQuery(e.target.value)} aria-label="Search shapes" />
       <div className="stencils">

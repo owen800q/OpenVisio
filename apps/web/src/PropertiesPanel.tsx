@@ -122,7 +122,7 @@ export function PropertiesPanel({ editor, onDuplicate, onDelete, onOrder }: Prop
     const weight = Math.round(s.strokeWidth * PT * 100) / 100;
     const size = Math.round(s.fontSize * PT * 100) / 100;
     return (
-      <aside className="right">
+      <div className="props">
         <div className="sec">
           <h4>{single ? node.name : `${selection.length} selected`}</h4>
           {single && (
@@ -219,14 +219,14 @@ export function PropertiesPanel({ editor, onDuplicate, onDelete, onOrder }: Prop
             <button type="button" onClick={onDelete}>Delete</button>
           </div>
         </div>
-      </aside>
+      </div>
     );
   }
 
   if (edge) {
     const weight = Math.round(edge.strokeWidth * PT * 100) / 100;
     return (
-      <aside className="right">
+      <div className="props">
         <div className="sec">
           <h4>{edges.length === 1 ? "Connector" : `${edges.length} connectors`}</h4>
           {edges.length === 1 && <input className="f text" value={edge.text} placeholder="Label" aria-label="Label" onChange={(e) => patchEdges({ text: e.target.value }, "text")} />}
@@ -273,13 +273,13 @@ export function PropertiesPanel({ editor, onDuplicate, onDelete, onOrder }: Prop
             <button type="button" onClick={onDelete}>Delete</button>
           </div>
         </div>
-      </aside>
+      </div>
     );
   }
 
   const preset = Object.entries(PAGE_SIZES).find(([, s]) => Math.abs(s.width - page.width) < 2 && Math.abs(s.height - page.height) < 2)?.[0] ?? "";
   return (
-    <aside className="right">
+    <div className="props">
       <div className="sec">
         <h4>Page</h4>
         <input className="f text" value={page.name} aria-label="Page name" onChange={(e) => editor.changePage((p) => ({ ...p, name: e.target.value }), { merge: "page:name" })} />
@@ -310,6 +310,6 @@ export function PropertiesPanel({ editor, onDuplicate, onDelete, onOrder }: Prop
         <p>Drag a shape from the left onto the page. Use the Connector tool to join shapes.</p>
         <p>Select a shape to change its colours, line and text here.</p>
       </div>
-    </aside>
+    </div>
   );
 }

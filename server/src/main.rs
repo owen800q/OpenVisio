@@ -3,12 +3,21 @@
 //! The built web app (`apps/web/dist`) is compiled into the binary, so there
 //! is nothing else to install or copy. Diagrams are opened in each visitor's
 //! browser and never reach this server.
+//!
+//! Optionally the server relays the AI agent's requests to one
+//! OpenAI-compatible endpoint chosen by whoever runs it (`--ai-url`). That
+//! is for endpoints that refuse calls made straight from a browser. The
+//! target is fixed at start-up, so the relay cannot be pointed elsewhere.
 
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
 
 use axum::{
     body::Body,
-    http::{header, HeaderValue, Method, Request, Response, StatusCode},
+    extract::State,
+    http::{header, HeaderMap, HeaderValue, Method, Request, Response, StatusCode},
+    routing::{get, post},
     Router,
 };
 use clap::Parser;
@@ -30,10 +39,45 @@ struct Args {
     /// Port to listen on.
     #[arg(long, short, env = "OPENVISIO_PORT", default_value_t = 8080)]
     port: u16,
+
+    /// Base URL of an OpenAI-compatible API, for example https://api.openai.com/v1.
+    /// Turns on the AI relay: the app can send its AI requests through this
+    /// server to that API, and nowhere else.
+    #[arg(long, env = "OPENVISIO_AI_URL")]
+    ai_url: Option<String>,
+
+    /// API key the relay adds to every request, so people need no key of
+    /// their own. Everyone who can reach this server can then use the key.
+    /// Set it in the environment, not on the command line.
+    #[arg(long, env = "OPENVISIO_AI_KEY", hide_env_values = true)]
+    ai_key: Option<String>,
+
+    /// Model the app suggests when it uses the relay.
+    #[arg(long, env = "OPENVISIO_AI_MODEL")]
+    ai_model: Option<String>,
 }
 
+struct Relay {
+    /// Full URL of the chat completions endpoint.
+    url: String,
+    key: Option<String>,
+    client: reqwest::Client,
+}
+
+struct AppState {
+    relay: Option<Relay>,
+    model: Option<String>,
+}
+
+/// Largest request the relay accepts and largest answer it passes back.
+const MAX_RELAY_REQUEST: usize = 2 * 1024 * 1024;
+const MAX_RELAY_RESPONSE: usize = 8 * 1024 * 1024;
+
+// connect-src is open because the AI agent calls the endpoint each person
+// configures, straight from their browser.
 const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; img-src 'self' data: blob:; \
-     style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'self'; frame-ancestors 'self'";
+     style-src 'self' 'unsafe-inline'; connect-src 'self' http: https:; object-src 'none'; \
+     base-uri 'self'; frame-ancestors 'self'";
 
 fn respond(status: StatusCode, content_type: &str, cache: &'static str, body: Body) -> Response<Body> {
     let mut response = Response::new(body);
@@ -82,6 +126,106 @@ async fn serve(request: Request<Body>) -> Response<Body> {
     }
 }
 
+fn json(status: StatusCode, body: String) -> Response<Body> {
+    respond(status, "application/json", "no-store", Body::from(body))
+}
+
+fn json_error(status: StatusCode, message: &str) -> Response<Body> {
+    json(
+        status,
+        serde_json::json!({ "error": { "message": message } }).to_string(),
+    )
+}
+
+/// Tells the app whether the relay is on. Never includes the key.
+async fn ai_config(State(state): State<Arc<AppState>>) -> Response<Body> {
+    let body = serde_json::json!({
+        "relay": state.relay.is_some(),
+        "hasKey": state.relay.as_ref().is_some_and(|r| r.key.is_some()),
+        "model": state.model,
+    });
+    json(StatusCode::OK, body.to_string())
+}
+
+/// Passes one chat completion request to the configured endpoint.
+async fn ai_relay(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Body) -> Response<Body> {
+    let Some(relay) = &state.relay else {
+        return json_error(StatusCode::NOT_FOUND, "The AI relay is not turned on for this server.");
+    };
+    // Requiring JSON keeps other websites from posting here through a visitor's browser.
+    let is_json = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().to_ascii_lowercase().starts_with("application/json"));
+    if !is_json {
+        return json_error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "Send application/json.");
+    }
+    let Ok(bytes) = axum::body::to_bytes(body, MAX_RELAY_REQUEST).await else {
+        return json_error(StatusCode::PAYLOAD_TOO_LARGE, "The request is too large.");
+    };
+    if serde_json::from_slice::<serde_json::Value>(&bytes).is_err() {
+        return json_error(StatusCode::BAD_REQUEST, "The request is not valid JSON.");
+    }
+
+    let mut request = relay
+        .client
+        .post(&relay.url)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(bytes);
+    if let Some(key) = &relay.key {
+        request = request.bearer_auth(key);
+    } else if let Some(authorization) = headers.get(header::AUTHORIZATION) {
+        request = request.header(header::AUTHORIZATION, authorization);
+    }
+    let mut upstream = match request.send().await {
+        Ok(response) => response,
+        Err(error) => {
+            eprintln!("AI relay: {}", error.without_url());
+            return json_error(StatusCode::BAD_GATEWAY, "The AI endpoint could not be reached.");
+        }
+    };
+    let status = StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let mut answer = Vec::new();
+    loop {
+        match upstream.chunk().await {
+            Ok(Some(chunk)) => {
+                if answer.len() + chunk.len() > MAX_RELAY_RESPONSE {
+                    return json_error(StatusCode::BAD_GATEWAY, "The AI endpoint's answer is too large.");
+                }
+                answer.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(_) => return json_error(StatusCode::BAD_GATEWAY, "The AI endpoint's answer was cut off."),
+        }
+    }
+    respond(status, "application/json", "no-store", Body::from(answer))
+}
+
+fn build_relay(args: &Args) -> Option<Relay> {
+    let base = args.ai_url.as_deref()?.trim().trim_end_matches('/');
+    if !(base.starts_with("http://") || base.starts_with("https://")) {
+        eprintln!("--ai-url must start with http:// or https://");
+        std::process::exit(1);
+    }
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(300))
+        // A redirect could send the request, and the key, somewhere else.
+        .redirect(reqwest::redirect::Policy::none())
+        .build();
+    let client = match client {
+        Ok(client) => client,
+        Err(error) => {
+            eprintln!("Cannot set up the AI relay: {error}");
+            std::process::exit(1);
+        }
+    };
+    Some(Relay {
+        url: format!("{base}/chat/completions"),
+        key: args.ai_key.clone().filter(|k| !k.trim().is_empty()),
+        client,
+    })
+}
+
 async fn shutdown() {
     let _ = tokio::signal::ctrl_c().await;
 }
@@ -104,9 +248,22 @@ async fn main() {
     } else {
         println!("  Open http://{address}");
     }
+    let relay = build_relay(&args);
+    if let Some(relay) = &relay {
+        println!(
+            "  AI relay:              {} ({})",
+            relay.url,
+            if relay.key.is_some() { "with the server's key" } else { "each person brings a key" }
+        );
+    }
     println!("Press Ctrl+C to stop.");
 
-    let app = Router::new().fallback(serve);
+    let state = Arc::new(AppState { relay, model: args.ai_model.clone() });
+    let app = Router::new()
+        .route("/api/ai", get(ai_config))
+        .route("/api/ai/chat/completions", post(ai_relay))
+        .fallback(serve)
+        .with_state(state);
     if let Err(error) = axum::serve(listener, app).with_graceful_shutdown(shutdown()).await {
         eprintln!("Server error: {error}");
         std::process::exit(1);

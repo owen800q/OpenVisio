@@ -23,7 +23,7 @@ import {
 import { DRAG_TYPE } from "./shapes.js";
 import type { Editor } from "./store.js";
 
-export type Tool = "select" | "connector" | "text" | "pan";
+export type Tool = "select" | "connector" | "text" | "pan" | "comment";
 
 export interface View {
   zoom: number;
@@ -187,6 +187,7 @@ type Drag =
   | { kind: "marquee"; start: Point; additive: boolean }
   | { kind: "connect"; from: EdgeEnd }
   | { kind: "text"; at: Point }
+  | { kind: "comment"; at: Point }
   | { kind: "endpoint"; key: string; edge: string; end: "from" | "to" };
 
 interface Ghost {
@@ -207,6 +208,8 @@ export interface CanvasProps {
   setEditing(id: string | null): void;
   onDropShape(key: string, point: Point): void;
   onPointerAt(point: Point | null): void;
+  /** Comment mode: the page was clicked here, on this node if any. */
+  onCommentAt(point: Point, node: string | undefined): void;
 }
 
 function snap(value: number, off: boolean): number {
@@ -222,7 +225,7 @@ function topNodeAt(page: DiagramPage, point: Point, except?: string): DiagramNod
 }
 
 export function Canvas(props: CanvasProps) {
-  const { editor, tool, setTool, view, setView, showGrid, edgeDefaults, editing, setEditing, onDropShape, onPointerAt } = props;
+  const { editor, tool, setTool, view, setView, showGrid, edgeDefaults, editing, setEditing, onDropShape, onPointerAt, onCommentAt } = props;
   const { page, selection } = editor;
   const svgRef = useRef<SVGSVGElement>(null);
   const drag = useRef<Drag | null>(null);
@@ -289,6 +292,12 @@ export function Canvas(props: CanvasProps) {
       return;
     }
     if (e.button !== 0) return;
+
+    if (tool === "comment") {
+      // Opened on release, so the comment box keeps the keyboard focus.
+      drag.current = { kind: "comment", at: point };
+      return;
+    }
 
     const handle = target.closest("[data-handle]")?.getAttribute("data-handle");
     if (handle && tool === "select") {
@@ -469,7 +478,9 @@ export function Canvas(props: CanvasProps) {
     if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId);
     if (!d) return;
     const point = pagePoint(e);
-    if (d.kind === "text") {
+    if (d.kind === "comment") {
+      onCommentAt(d.at, topNodeAt(page, d.at)?.id);
+    } else if (d.kind === "text") {
       const node: DiagramNode = {
         id: newId(),
         type: "text",
@@ -531,7 +542,7 @@ export function Canvas(props: CanvasProps) {
   const singleNode = single ? page.nodes.find((n) => n.id === single) : undefined;
   const singleEdge = single ? page.edges.find((ed) => ed.id === single) : undefined;
   const hs = 8 / view.zoom;
-  const cursor = drag.current?.kind === "pan" ? "grabbing" : tool === "pan" || spaceDown ? "grab" : tool === "connector" ? "crosshair" : tool === "text" ? "text" : "default";
+  const cursor = drag.current?.kind === "pan" ? "grabbing" : tool === "pan" || spaceDown ? "grab" : tool === "connector" || tool === "comment" ? "crosshair" : tool === "text" ? "text" : "default";
 
   return (
     <>
