@@ -58,6 +58,8 @@ export interface AiChange {
 const MAX_TEXT = 2000;
 const MAX_OPERATIONS = 500;
 const MAX_MOVES = 5000;
+/** Longest shape text sent to the model. */
+const DESCRIBE_TEXT = 300;
 
 function str(value: unknown, max = MAX_TEXT): string | undefined {
   return typeof value === "string" ? value.slice(0, max) : undefined;
@@ -344,31 +346,62 @@ export function applyOperations(
    * inside it, and loose connector ends on the moved shapes follow them.
    * Returns how many shapes were carried along.
    */
-  const place = (node: DiagramNode, next: DiagramNode): number => {
+  /**
+   * What is inside what, and which shape each loose connector end touches.
+   * Worked out once for a batch of moves, so large pages stay fast.
+   */
+  const snapshot = () => {
+    const current: DiagramPage = { ...page, nodes, edges };
+    const children = new Map<string, string[]>();
+    for (const [child, parent] of containers(current)) children.set(parent, [...(children.get(parent) ?? []), child]);
+    const owners = new Map<string, [string | undefined, string | undefined]>();
+    for (const e of edges) {
+      if ("node" in e.from && "node" in e.to) continue;
+      owners.set(e.id, [endNode(current, e.from), endNode(current, e.to)]);
+    }
+    const inside = (id: string): string[] => {
+      const found: string[] = [];
+      const queue = [id];
+      while (queue.length > 0) for (const child of children.get(queue.shift()!) ?? []) if (!found.includes(child)) found.push(child), queue.push(child);
+      return found;
+    };
+    return { owners, inside };
+  };
+  /**
+   * Put a changed node in place of the old one. A container carries what is
+   * inside it, and loose connector ends on the moved shapes follow them.
+   * Returns how many shapes were carried along.
+   */
+  const place = (node: DiagramNode, next: DiagramNode, snap = snapshot()): number => {
     const dx = next.x - node.x;
     const dy = next.y - node.y;
-    const current: DiagramPage = { ...page, nodes, edges };
     const carried = new Set<string>();
     if (dx !== 0 || dy !== 0) {
-      const inside = contentsOf(current, node.id);
+      const inside = snap.inside(node.id);
       const own = new Set<string>();
-      for (const id of inside) if (placed.has(id)) for (const sub of [id, ...contentsOf(current, id)]) own.add(sub);
+      for (const id of inside) if (placed.has(id)) for (const sub of [id, ...snap.inside(id)]) own.add(sub);
       for (const id of inside) if (!own.has(id)) carried.add(id);
-      const shift = (end: EdgeEnd): EdgeEnd => {
-        if ("node" in end) return end;
-        const owner = endNode(current, end);
-        return owner && (owner === node.id || carried.has(owner)) ? { x: end.x + dx, y: end.y + dy } : end;
-      };
+      const follows = (owner: string | undefined) => owner !== undefined && (owner === node.id || carried.has(owner));
       edges = edges.map((e) => {
-        const from = shift(e.from);
-        const to = shift(e.to);
+        const owner = snap.owners.get(e.id);
+        if (!owner) return e;
+        const from = !("node" in e.from) && follows(owner[0]) ? { x: e.from.x + dx, y: e.from.y + dy } : e.from;
+        const to = !("node" in e.to) && follows(owner[1]) ? { x: e.to.x + dx, y: e.to.y + dy } : e.to;
         return from === e.from && to === e.to ? e : { ...e, from, to };
       });
     }
     nodes = nodes.map((n) => (n.id === node.id ? next : carried.has(n.id) ? { ...n, x: n.x + dx, y: n.y + dy } : n));
     return carried.size;
   };
-  const findNode = (id: string) => nodes.find((n) => n.id === real(id));
+  const findNode = (id: string) => {
+    const exact = nodes.find((n) => n.id === real(id));
+    if (exact) return exact;
+    // Models sometimes name a shape by its text instead of its id; accept that when only one shape has that text.
+    const key = id.replace(/\s+/g, " ").trim().toLowerCase();
+    if (!key) return undefined;
+    const named = nodes.filter((n) => n.text.replace(/\s+/g, " ").trim().toLowerCase() === key);
+    return named.length === 1 ? named[0] : undefined;
+  };
   const label = (node: DiagramNode) => `${node.name} ${quote(node.text)}`;
 
   // New shapes without a position go under everything else, in a column.
@@ -452,6 +485,8 @@ export function applyOperations(
         break;
       }
       case "move": {
+        // Containment is read from the layout before this batch of moves.
+        const snap = snapshot();
         let count = 0;
         for (const item of op.items) {
           const node = findNode(item.id);
@@ -462,7 +497,7 @@ export function applyOperations(
           const x = Math.round(item.x);
           const y = Math.round(item.y);
           if (x === node.x && y === node.y) continue;
-          place(node, { ...node, x, y });
+          place(node, { ...node, x, y }, snap);
           count++;
         }
         if (count > 0) changes.push({ kind: "change", text: `Move ${count} shape${count === 1 ? "" : "s"}` });
@@ -511,9 +546,9 @@ export function applyOperations(
         break;
       }
       case "delete": {
-        const id = real(op.id);
-        const node = nodes.find((n) => n.id === id);
-        const edge = edges.find((e) => e.id === id);
+        const node = findNode(op.id);
+        const id = node?.id ?? real(op.id);
+        const edge = node ? undefined : edges.find((e) => e.id === id);
         if (!node && !edge) {
           if (!removed.has(id)) skipped.push(`Nothing with id ${op.id} to delete.`);
           break;
@@ -560,7 +595,9 @@ export function describePage(page: DiagramPage): string {
   return JSON.stringify({
     page: { name: page.name, width: page.width, height: page.height },
     nodes: page.nodes.map((n) => {
-      const node: Record<string, unknown> = { id: n.id, shape: n.name, text: n.text, x: r(n.x), y: r(n.y), w: r(n.w), h: r(n.h) };
+      // Long notes are shortened so big pages fit the model's context.
+      const text = n.text.length > DESCRIBE_TEXT ? `${n.text.slice(0, DESCRIBE_TEXT - 1)}…` : n.text;
+      const node: Record<string, unknown> = { id: n.id, shape: n.name, text, x: r(n.x), y: r(n.y), w: r(n.w), h: r(n.h) };
       if (n.angle) node["angle"] = r(n.angle);
       const inside = parents.get(n.id);
       if (inside) node["inside"] = inside;
@@ -603,6 +640,7 @@ export function systemPrompt(catalogue: string): string {
     "- Moving a container moves everything inside it by the same amount, unless you also give those shapes their own new position in the same answer.",
     "- Loose connector ends follow the shapes they touch when those move.",
     "- Edges list the ids of the nodes they connect.",
+    "- Text longer than 300 characters is shortened and ends with …; to change such text, write the whole new text.",
     "",
     "Before answering, work out what the person means for the diagram as a whole, not only the one item named:",
     '- "The outer box", "the group", "the zone around X" mean the container of X: follow "inside". "Everything in X" means the nodes in its "contains", at any depth.',
