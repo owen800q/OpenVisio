@@ -44,7 +44,7 @@ describe("parseAiReply", () => {
   });
 
   it("shows anything else as plain text", () => {
-    expect(parseAiReply("The flow looks fine.")).toEqual({ reply: "The flow looks fine.", operations: [] });
+    expect(parseAiReply("The flow looks fine.")).toEqual({ reply: "The flow looks fine.", operations: [], prose: true });
     expect(parseAiReply("{broken").operations).toEqual([]);
   });
 

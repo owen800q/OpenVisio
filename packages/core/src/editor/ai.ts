@@ -48,6 +48,8 @@ export interface AiReply {
   operations: AiOperation[];
   /** The answer was cut off; only the operations that were complete are here. */
   partial?: boolean;
+  /** The answer had no JSON object at all, only prose, so it cannot have changed anything. */
+  prose?: boolean;
 }
 
 export interface AiChange {
@@ -215,7 +217,7 @@ function stripThinking(content: string): string {
 export function parseAiReply(content: string): AiReply {
   const text = stripThinking(content);
   const found = extractAnswer(text);
-  if (!found) return { reply: text.slice(0, 20000), operations: [] };
+  if (!found) return { reply: text.slice(0, 20000), operations: [], prose: true };
   const o = found.value;
   const list = Array.isArray(o["operations"]) ? o["operations"].slice(0, MAX_OPERATIONS) : [];
   const operations = list.map(readOperation).filter((op): op is AiOperation => op !== undefined);

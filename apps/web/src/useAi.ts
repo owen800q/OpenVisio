@@ -22,6 +22,8 @@ export interface AiMessage {
   text: string;
   /** What was actually sent, when the chat shows a short label such as “Tidy layout”. */
   prompt?: string;
+  /** The model's own reply, without notes the app added for the person. */
+  reply?: string;
   proposal?: Proposal;
 }
 
@@ -37,15 +39,33 @@ export const lookupShape: ShapeLookup = (key) => {
 
 const HISTORY = 8;
 
-/** A turn as the model sees it again later: the full request, and the changes it made, so follow-ups make sense. */
+/**
+ * A turn as the model sees it again later. Earlier answers are replayed in
+ * the JSON form the model must answer in, with the operations they carried,
+ * so the history never shows it a prose way of "making" changes to copy.
+ */
 function historyText(m: AiMessage): string {
   if (m.role === "user") return m.prompt ?? m.text;
   const p = m.proposal;
-  if (!p || p.changes.length === 0) return m.text;
-  const state = p.state === "applied" ? "applied" : p.state === "discarded" ? "discarded by the person" : "not applied yet";
-  const listed = p.changes.slice(0, 40).map((c) => `- ${c.text}`).join("\n");
-  return `${m.text}\n\n(Changes ${state}:\n${listed}${p.changes.length > 40 ? `\n- and ${p.changes.length - 40} more` : ""})`;
+  let budget = HISTORY_ITEMS;
+  const operations = !p || p.state === "discarded"
+    ? []
+    : p.operations.flatMap((op): unknown[] => {
+        if (budget <= 0) return [];
+        if (op.op !== "move") return budget--, [op];
+        const items = op.items.slice(0, budget);
+        budget -= items.length;
+        return [{ op: "move", items: items.map((i) => [i.id, Math.round(i.x), Math.round(i.y)]) }];
+      });
+  return JSON.stringify({ reply: m.reply ?? m.text, operations });
 }
+
+/** How many operations (or moved shapes) of an earlier answer are replayed. */
+const HISTORY_ITEMS = 60;
+/** Sent when a model answers in prose: one more chance to give the changes it described. */
+const JSON_NUDGE =
+  'Your answer had no JSON, so nothing on the page changed. Answer again with only the JSON object {"reply": ..., "operations": [...]} as the system message says, with the operations for any change you described. If no change is needed, give an empty operations list.';
+
 /** The most tokens asked for when a first answer was cut off. */
 const RETRY_TOKENS = 32768;
 
@@ -123,13 +143,20 @@ export function useAi(editor: Editor, settings: AiSettings) {
             limit = s.maxTokens;
           }
         }
-        const reply = parseAiReply(answer.text);
+        let reply = parseAiReply(answer.text);
+        if (reply.prose && !answer.truncated && !/Do not change anything/.test(request)) {
+          // Models sometimes describe changes in words without sending them; ask once for the JSON.
+          const again = await chat(s, [...conversation, { role: "assistant", content: answer.text }, { role: "user", content: JSON_NUDGE }], controller.signal, limit);
+          const second = parseAiReply(again.text);
+          if (!second.prose) (answer = again), (reply = second);
+        }
         const cutOff = answer.truncated || reply.partial === true;
         // Work out the changes against the page as it is now.
         const current = latest.current.editor.diagram.pages.find((p) => p.id === pageId);
         if (!current) throw new AiError("The page this request was about is gone, so the answer was not used.");
         const preview = applyOperations(current, reply.operations, lookupShape);
         let text = reply.reply || (preview.changes.length > 0 ? "Here is what I suggest." : "(The answer was empty.)");
+        if (reply.prose && !/Do not change anything/.test(request)) text += "\n\nNothing on the page was changed: the agent answered in words only, without a list of changes. Try asking again, more specifically.";
         if (cutOff) {
           const where = limit > 0 ? ` at the ${limit.toLocaleString()} token limit` : " by the endpoint";
           text +=
@@ -137,7 +164,7 @@ export function useAi(editor: Editor, settings: AiSettings) {
               ? `\n\nThe answer was cut off${where}, so these are only the changes it finished. Check them before you apply them, or ask for less at a time. You can raise Max tokens in AI settings.`
               : `\n\nThe answer was cut off${where} before any change was complete. Ask for less at a time, or raise Max tokens in AI settings.`;
         }
-        const message: Omit<AiMessage, "id"> = { role: "assistant", text };
+        const message: Omit<AiMessage, "id"> = { role: "assistant", text, reply: reply.reply };
         if (preview.changes.length > 0 || preview.skipped.length > 0) {
           const proposal: Proposal = {
             operations: reply.operations,
