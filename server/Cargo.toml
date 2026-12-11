@@ -1,0 +1,18 @@
+[package]
+name = "openvisio-server"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Single-file web server with the OpenVisio web app embedded"
+publish = false
+
+[[bin]]
+name = "openvisio"
+path = "src/main.rs"
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+clap = { version = "4", features = ["derive", "env"] }
+mime_guess = "2"
+rust-embed = "8"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal"] }
