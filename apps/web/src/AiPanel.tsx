@@ -5,7 +5,7 @@ import { ImageError, MAX_IMAGES, imageFiles, prepareImage } from "./aiImages.js"
 
 export const QUICK_PROMPTS = {
   review: "Review this diagram. List problems such as dead ends, missing steps, decision branches without labels, or unclear names. Do not change anything.",
-  tidy: "Tidy the layout: align the shapes on the grid, even out the spacing and avoid crossing connectors. Keep every shape, text and connection, and keep shapes inside their containers. Use one move operation for the new positions, and list only shapes that move.",
+  tidy: "Tidy the layout: align the shapes on the grid, even out the spacing and avoid crossing connectors. Keep every shape, text and connection, and keep shapes inside their containers. Use the layout tools: arrange the shapes inside each container, fit each container around its contents, then arrange the containers. Use move only for shapes the tools cannot place.",
   fix: "Find the problems in this diagram and fix them.",
   explain: "Explain what the selected shapes do in this diagram. Do not change anything.",
 } as const;
@@ -93,7 +93,7 @@ export function AiPanel({ ai, settings, pageSummary, hasSelection, onOpenSetting
       </div>
       <div className="aistat">
         <span className={`dot${ai.busy ? " busy" : ready ? "" : " off"}`} />
-        {ai.busy ? "Thinking…" : ready ? `Ready · reads this page (${pageSummary})` : "Add an endpoint to start"}
+        {ai.checking ? "Checking the result…" : ai.busy ? "Thinking…" : ready ? `Ready · reads this page (${pageSummary})` : "Add an endpoint to start"}
       </div>
       <div className="aibody" ref={bodyRef}>
         {!ready && (
@@ -108,7 +108,7 @@ export function AiPanel({ ai, settings, pageSummary, hasSelection, onOpenSetting
           <div className="info">Ask a question about the diagram or describe a change, for example “add a payment step before packing”. The agent sees the shapes and connectors on this page. It does not see your comments marked as internal notes.</div>
         )}
         {ai.messages.map((m) => (
-          <div key={m.id} className={`turn ${m.role}`}>
+          <div key={m.id} className={`turn ${m.role}${m.check ? " check" : ""}`}>
             {m.images && m.images.length > 0 && (
               <div className="msgimgs">
                 {m.images.map((src, i) => (
@@ -121,7 +121,7 @@ export function AiPanel({ ai, settings, pageSummary, hasSelection, onOpenSetting
               <div className={`plan ${m.proposal.state}`}>
                 <h5>
                   <span>
-                    {m.proposal.state === "applied" ? "Applied changes" : m.proposal.state === "discarded" ? "Discarded changes" : "Proposed changes"} · {m.proposal.changes.length}
+                    {m.proposal.state === "applied" ? "Applied changes" : m.proposal.state === "discarded" ? "Discarded changes" : m.proposal.followUp ? "Suggested fix" : "Proposed changes"} · {m.proposal.changes.length}
                   </span>
                 </h5>
                 {m.proposal.changes.map((c, i) => (

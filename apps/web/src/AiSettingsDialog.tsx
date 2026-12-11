@@ -107,6 +107,14 @@ export function AiSettingsDialog({ settings, server, onSave, onClose }: AiSettin
             <input type="checkbox" checked={draft.askFirst} onChange={(e) => set({ askFirst: e.target.checked })} />
             Ask before applying changes
           </label>
+          <label className="chk">
+            <input type="checkbox" checked={draft.selfCheck} onChange={(e) => set({ selfCheck: e.target.checked })} />
+            Check the result after changes are applied, and suggest fixes (one more request each time)
+          </label>
+          <label className="chk">
+            <input type="checkbox" checked={draft.checkWithPicture} disabled={!draft.selfCheck} onChange={(e) => set({ checkWithPicture: e.target.checked })} />
+            Show the model a picture of the page when it checks (for models that can see images)
+          </label>
           <div className="testline">
             <button type="button" className="btn line" disabled={!canTry || test.state === "running"} onClick={() => void runTest()}>
               ⚡ Test connection

@@ -1,9 +1,10 @@
 /** The conversation with the AI agent and the changes it proposes. */
 import { useCallback, useRef, useState } from "react";
-import { applyOperations, describePage, parseAiReply, systemPrompt, type AiChange, type AiOperation, type ShapeLookup } from "@openvisio/core";
+import { applyOperations, describePage, parseAiReply, reviewRequest, systemPrompt, type AiChange, type AiOperation, type AiReply, type DiagramPage, type ShapeLookup } from "@openvisio/core";
 import { AiError, chat, type AiSettings, type ChatMessage } from "./ai.js";
 import { AI_CATALOGUE, findAiShape } from "./shapes.js";
 import type { Editor } from "./store.js";
+import { pagePicture } from "./aiImages.js";
 
 export interface Proposal {
   operations: AiOperation[];
@@ -14,6 +15,10 @@ export interface Proposal {
   commentIds: string[];
   /** The page the agent was looking at; the changes go there even if another page is open now. */
   pageId: string;
+  /** What the person asked for, so the result can be checked against it. */
+  request: string;
+  /** Suggested by the agent's own check of earlier changes; applying it is not checked again. */
+  followUp?: boolean;
 }
 
 export interface AiMessage {
@@ -26,6 +31,8 @@ export interface AiMessage {
   reply?: string;
   /** Images the person attached, as data: URLs. */
   images?: string[];
+  /** The agent's review of changes it made. */
+  check?: boolean;
   proposal?: Proposal;
 }
 
@@ -67,6 +74,34 @@ function historyText(m: AiMessage): string {
   return JSON.stringify({ reply: m.reply ?? m.text, operations });
 }
 
+/**
+ * Send a conversation and read the answer: ask again with more room when it
+ * was cut off, and once more for the JSON when the model answered in words.
+ */
+async function ask(s: AiSettings, conversation: ChatMessage[], signal: AbortSignal, wantsChanges: boolean): Promise<{ reply: AiReply; cutOff: boolean; limit: number }> {
+  let answer = await chat(s, conversation, signal);
+  let limit = s.maxTokens;
+  if (answer.truncated && limit > 0 && limit < RETRY_TOKENS) {
+    // Large pages need long answers, e.g. to tidy every shape: ask once more with room for it.
+    limit = Math.min(RETRY_TOKENS, Math.max(16384, limit * 4));
+    try {
+      answer = await chat(s, conversation, signal, limit);
+    } catch (e) {
+      if (signal.aborted) throw e;
+      // The endpoint may refuse a larger limit; keep the first answer.
+      limit = s.maxTokens;
+    }
+  }
+  let reply = parseAiReply(answer.text);
+  if (reply.prose && !answer.truncated && wantsChanges) {
+    // Models sometimes describe changes in words without sending them; ask once for the JSON.
+    const again = await chat(s, [...conversation, { role: "assistant", content: answer.text }, { role: "user", content: JSON_NUDGE }], signal, limit);
+    const second = parseAiReply(again.text);
+    if (!second.prose) (answer = again), (reply = second);
+  }
+  return { reply, cutOff: answer.truncated || reply.partial === true, limit };
+}
+
 /** A message's content: text alone, or text followed by the attached images. */
 function withImages(text: string, images: string[]): ChatMessage["content"] {
   if (images.length === 0) return text;
@@ -90,19 +125,74 @@ export function useAi(editor: Editor, settings: AiSettings) {
   const latest = useRef({ editor, settings, messages });
   latest.current = { editor, settings, messages };
 
-  const applyProposal = useCallback((proposal: Proposal) => {
+  /** Apply a proposal to its page; returns the page before and after, or nothing if the page is gone. */
+  const applyProposal = useCallback((proposal: Proposal): { before: DiagramPage; after: DiagramPage; changes: AiChange[] } | undefined => {
     const resolved = new Set(proposal.commentIds);
-    latest.current.editor.changeDiagram((diagram) => {
-      const page = diagram.pages.find((p) => p.id === proposal.pageId);
-      if (!page) return diagram;
-      let next = applyOperations(page, proposal.operations, lookupShape).page;
-      if (resolved.size > 0 && next.comments) {
-        next = { ...next, comments: next.comments.map((c) => (resolved.has(c.id) ? { ...c, resolved: true, reply: "Applied by the AI agent" } : c)) };
-      }
-      return next === page ? diagram : { ...diagram, pages: diagram.pages.map((p) => (p === page ? next : p)) };
-    });
+    const before = latest.current.editor.diagram.pages.find((p) => p.id === proposal.pageId);
+    if (!before) return undefined;
+    const result = applyOperations(before, proposal.operations, lookupShape);
+    let after = result.page;
+    if (resolved.size > 0 && after.comments) {
+      after = { ...after, comments: after.comments.map((c) => (resolved.has(c.id) ? { ...c, resolved: true, reply: "Applied by the AI agent" } : c)) };
+    }
+    if (after !== before) latest.current.editor.changeDiagram((diagram) => ({ ...diagram, pages: diagram.pages.map((p) => (p.id === proposal.pageId ? after : p)) }));
     latest.current.editor.select([]);
+    return { before, after, changes: result.changes };
   }, []);
+
+  const [checking, setChecking] = useState(false);
+  /**
+   * After changes are applied, ask the model to review the result against the
+   * request, with automatic layout checks, and offer any fixes it suggests.
+   */
+  const check = async (request: string, result: { before: DiagramPage; after: DiagramPage; changes: AiChange[] }) => {
+    const s = latest.current.settings;
+    if (!s.selfCheck || abort.current || result.changes.length === 0) return;
+    const push = (message: Omit<AiMessage, "id">) => setMessages((list) => [...list, { ...message, id: ++counter.current }]);
+    const controller = new AbortController();
+    abort.current = controller;
+    setBusy(true);
+    setChecking(true);
+    try {
+      const review = reviewRequest(request, result.changes, result.before, result.after);
+      const picture = s.checkWithPicture ? await pagePicture(result.after) : undefined;
+      const conversation = (withPicture: boolean): ChatMessage[] => [
+        { role: "system", content: systemPrompt(AI_CATALOGUE) },
+        {
+          role: "user",
+          content: withPicture && picture ? withImages(`${review}\n\nA picture of the page as it looks now is attached. Use it to judge the layout.`, [picture]) : review,
+        },
+      ];
+      let answer: Awaited<ReturnType<typeof ask>>;
+      try {
+        answer = await ask(s, conversation(true), controller.signal, true);
+      } catch (e) {
+        // A model that cannot see images still checks from the page description.
+        if (!(picture && e instanceof AiError && /accept images/.test(e.message))) throw e;
+        answer = await ask(s, conversation(false), controller.signal, true);
+      }
+      const { reply, cutOff } = answer;
+      const current = latest.current.editor.diagram.pages.find((p) => p.id === result.after.id);
+      if (!current) return;
+      const preview = applyOperations(current, reply.operations, lookupShape);
+      const verdict = reply.reply.trim() || (preview.changes.length > 0 ? "The result can be improved." : "Looks good.");
+      const message: Omit<AiMessage, "id"> = { role: "assistant", text: `Self-check: ${verdict}`, reply: reply.reply, check: true };
+      if (preview.changes.length > 0) {
+        message.text += cutOff ? "\n\nThe check was cut off, so only part of the fix is shown." : "\n\nApply the fix below if you agree.";
+        message.proposal = { operations: reply.operations, changes: preview.changes, skipped: preview.skipped, state: "pending", commentIds: [], pageId: current.id, request, followUp: true };
+      }
+      push(message);
+    } catch (e) {
+      // A check that fails is not worth an error in the chat unless the person stopped it.
+      if (!(e instanceof AiError && e.message === "Stopped.")) console.error(e);
+    } finally {
+      abort.current = null;
+      setBusy(false);
+      setChecking(false);
+    }
+  };
+  const checkRef = useRef(check);
+  checkRef.current = check;
 
   const setProposalState = useCallback((id: number, state: Proposal["state"]) => {
     setMessages((list) => list.map((m) => (m.id === id && m.proposal ? { ...m, proposal: { ...m.proposal, state } } : m)));
@@ -112,8 +202,9 @@ export function useAi(editor: Editor, settings: AiSettings) {
     (id: number) => {
       const message = latest.current.messages.find((m) => m.id === id);
       if (!message?.proposal || message.proposal.state !== "pending") return;
-      applyProposal(message.proposal);
+      const result = applyProposal(message.proposal);
       setProposalState(id, "applied");
+      if (result && !message.proposal.followUp) void checkRef.current(message.proposal.request, result);
     },
     [applyProposal, setProposalState],
   );
@@ -139,6 +230,7 @@ export function useAi(editor: Editor, settings: AiSettings) {
       const controller = new AbortController();
       abort.current = controller;
       setBusy(true);
+      let applied: ReturnType<typeof applyProposal>;
       try {
         const conversation: ChatMessage[] = [
           { role: "system", content: systemPrompt(AI_CATALOGUE) },
@@ -149,33 +241,14 @@ export function useAi(editor: Editor, settings: AiSettings) {
           },
         ];
         const pageId = ed.page.id;
-        let answer = await chat(s, conversation, controller.signal);
-        let limit = s.maxTokens;
-        if (answer.truncated && limit > 0 && limit < RETRY_TOKENS) {
-          // Large pages need long answers, e.g. to tidy every shape: ask once more with room for it.
-          limit = Math.min(RETRY_TOKENS, Math.max(16384, limit * 4));
-          try {
-            answer = await chat(s, conversation, controller.signal, limit);
-          } catch (e) {
-            if (controller.signal.aborted) throw e;
-            // The endpoint may refuse a larger limit; keep the first answer.
-            limit = s.maxTokens;
-          }
-        }
-        let reply = parseAiReply(answer.text);
-        if (reply.prose && !answer.truncated && !/Do not change anything/.test(request)) {
-          // Models sometimes describe changes in words without sending them; ask once for the JSON.
-          const again = await chat(s, [...conversation, { role: "assistant", content: answer.text }, { role: "user", content: JSON_NUDGE }], controller.signal, limit);
-          const second = parseAiReply(again.text);
-          if (!second.prose) (answer = again), (reply = second);
-        }
-        const cutOff = answer.truncated || reply.partial === true;
+        const wantsChanges = !/Do not change anything/.test(request);
+        const { reply, cutOff, limit } = await ask(s, conversation, controller.signal, wantsChanges);
         // Work out the changes against the page as it is now.
         const current = latest.current.editor.diagram.pages.find((p) => p.id === pageId);
         if (!current) throw new AiError("The page this request was about is gone, so the answer was not used.");
         const preview = applyOperations(current, reply.operations, lookupShape);
         let text = reply.reply || (preview.changes.length > 0 ? "Here is what I suggest." : "(The answer was empty.)");
-        if (reply.prose && !/Do not change anything/.test(request)) text += "\n\nNothing on the page was changed: the agent answered in words only, without a list of changes. Try asking again, more specifically.";
+        if (reply.prose && wantsChanges) text += "\n\nNothing on the page was changed: the agent answered in words only, without a list of changes. Try asking again, more specifically.";
         if (cutOff) {
           const where = limit > 0 ? ` at the ${limit.toLocaleString()} token limit` : " by the endpoint";
           text +=
@@ -193,8 +266,9 @@ export function useAi(editor: Editor, settings: AiSettings) {
             state: preview.changes.length === 0 ? "discarded" : s.askFirst || cutOff ? "pending" : "applied",
             commentIds: options.commentIds ?? [],
             pageId,
+            request,
           };
-          if (proposal.state === "applied") applyProposal(proposal);
+          if (proposal.state === "applied") applied = applyProposal(proposal);
           message.proposal = proposal;
         }
         push(message);
@@ -205,6 +279,7 @@ export function useAi(editor: Editor, settings: AiSettings) {
         abort.current = null;
         setBusy(false);
       }
+      if (applied) void checkRef.current(request, applied);
     },
     [applyProposal],
   );
@@ -215,7 +290,7 @@ export function useAi(editor: Editor, settings: AiSettings) {
     setMessages([]);
   }, []);
 
-  return { messages, busy, send, stop, clear, apply, discard };
+  return { messages, busy, checking, send, stop, clear, apply, discard };
 }
 
 export type Ai = ReturnType<typeof useAi>;

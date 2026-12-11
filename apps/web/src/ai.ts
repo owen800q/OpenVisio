@@ -18,6 +18,10 @@ export interface AiSettings {
   askFirst: boolean;
   /** Send requests through the OpenVisio server instead of straight to the endpoint. */
   useRelay: boolean;
+  /** After changes are applied, have the agent review the result and suggest fixes. */
+  selfCheck: boolean;
+  /** Show the model a picture of the page when it checks its changes (needs a model that sees images). */
+  checkWithPicture: boolean;
 }
 
 export interface Preset {
@@ -48,6 +52,8 @@ export const DEFAULT_SETTINGS: AiSettings = {
   maxTokens: 4096,
   askFirst: true,
   useRelay: false,
+  selfCheck: true,
+  checkWithPicture: false,
 };
 
 const STORAGE_KEY = "openvisio.ai";
