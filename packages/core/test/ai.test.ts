@@ -130,6 +130,13 @@ describe("applyOperations", () => {
     expect(changes).toHaveLength(3);
   });
 
+  it("accepts a shape's unique text in place of its id", () => {
+    const { page: next, skipped } = applyOperations(page(), [{ op: "update_node", id: "Check stock", x: 120 }, { op: "delete", id: "pack" }], lookup);
+    expect(skipped).toEqual([]);
+    expect(next.nodes).toHaveLength(1);
+    expect(next.nodes[0]).toMatchObject({ id: "a", x: 120 });
+  });
+
   it("skips what it cannot do and leaves the page alone", () => {
     const before = page();
     const { page: next, changes, skipped } = applyOperations(
@@ -281,5 +288,26 @@ describe("containers", () => {
     ]);
     expect(text).toContain("1. [on node web (Process “Web”), inside node zone (Process “DMZ”)] Remove the outer box");
     expect(text).toContain("2. [at x 60, y 60, over node zone (Process “DMZ”), which contains 2 nodes] Remove this");
+  });
+});
+
+describe("large pages", () => {
+  it("moves every shape of an 800-shape page quickly", () => {
+    const p = createDiagram().pages[0]!;
+    for (let z = 0; z < 20; z++) {
+      p.nodes.push({ id: `z${z}`, type: "rect", name: "Shape", x: (z % 5) * 1000, y: Math.floor(z / 5) * 1000, w: 900, h: 900, angle: 0, text: "", style: { ...DEFAULT_STYLE } });
+      for (let i = 0; i < 40; i++) {
+        p.nodes.push({ id: `n${z}_${i}`, type: "rect", name: "Shape", x: (z % 5) * 1000 + 20 + (i % 6) * 140, y: Math.floor(z / 5) * 1000 + 20 + Math.floor(i / 6) * 120, w: 120, h: 60, angle: 0, text: "x", style: { ...DEFAULT_STYLE } });
+      }
+    }
+    for (let i = 0; i < 600; i++) {
+      const a = p.nodes[(i * 7) % p.nodes.length]!;
+      p.edges.push({ ...DEFAULT_EDGE, id: `e${i}`, from: { x: a.x, y: a.y + 10 }, to: { node: p.nodes[(i * 13) % p.nodes.length]!.id } });
+    }
+    const start = performance.now();
+    const { changes } = applyOperations(p, [{ op: "move", items: p.nodes.map((n) => ({ id: n.id, x: n.x + 24, y: n.y + 24 })) }], lookup);
+    expect(changes).toEqual([{ kind: "change", text: "Move 820 shapes" }]);
+    // This took about 12 seconds before containment was worked out once per batch.
+    expect(performance.now() - start).toBeLessThan(2000);
   });
 });

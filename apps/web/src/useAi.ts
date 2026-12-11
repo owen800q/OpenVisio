@@ -12,12 +12,16 @@ export interface Proposal {
   state: "pending" | "applied" | "discarded";
   /** Review comments this proposal answers; they are resolved when it is applied. */
   commentIds: string[];
+  /** The page the agent was looking at; the changes go there even if another page is open now. */
+  pageId: string;
 }
 
 export interface AiMessage {
   id: number;
   role: "user" | "assistant" | "error";
   text: string;
+  /** What was actually sent, when the chat shows a short label such as “Tidy layout”. */
+  prompt?: string;
   proposal?: Proposal;
 }
 
@@ -32,6 +36,16 @@ export const lookupShape: ShapeLookup = (key) => {
 };
 
 const HISTORY = 8;
+
+/** A turn as the model sees it again later: the full request, and the changes it made, so follow-ups make sense. */
+function historyText(m: AiMessage): string {
+  if (m.role === "user") return m.prompt ?? m.text;
+  const p = m.proposal;
+  if (!p || p.changes.length === 0) return m.text;
+  const state = p.state === "applied" ? "applied" : p.state === "discarded" ? "discarded by the person" : "not applied yet";
+  const listed = p.changes.slice(0, 40).map((c) => `- ${c.text}`).join("\n");
+  return `${m.text}\n\n(Changes ${state}:\n${listed}${p.changes.length > 40 ? `\n- and ${p.changes.length - 40} more` : ""})`;
+}
 /** The most tokens asked for when a first answer was cut off. */
 const RETRY_TOKENS = 32768;
 
@@ -45,10 +59,14 @@ export function useAi(editor: Editor, settings: AiSettings) {
 
   const applyProposal = useCallback((proposal: Proposal) => {
     const resolved = new Set(proposal.commentIds);
-    latest.current.editor.changePage((page) => {
-      const next = applyOperations(page, proposal.operations, lookupShape).page;
-      if (resolved.size === 0 || !next.comments) return next;
-      return { ...next, comments: next.comments.map((c) => (resolved.has(c.id) ? { ...c, resolved: true, reply: "Applied by the AI agent" } : c)) };
+    latest.current.editor.changeDiagram((diagram) => {
+      const page = diagram.pages.find((p) => p.id === proposal.pageId);
+      if (!page) return diagram;
+      let next = applyOperations(page, proposal.operations, lookupShape).page;
+      if (resolved.size > 0 && next.comments) {
+        next = { ...next, comments: next.comments.map((c) => (resolved.has(c.id) ? { ...c, resolved: true, reply: "Applied by the AI agent" } : c)) };
+      }
+      return next === page ? diagram : { ...diagram, pages: diagram.pages.map((p) => (p === page ? next : p)) };
     });
     latest.current.editor.select([]);
   }, []);
@@ -75,12 +93,12 @@ export function useAi(editor: Editor, settings: AiSettings) {
       if (!request || abort.current) return;
       const { editor: ed, settings: s, messages: earlier } = latest.current;
       const push = (message: Omit<AiMessage, "id">) => setMessages((list) => [...list, { ...message, id: ++counter.current }]);
-      push({ role: "user", text: options.shown ?? request });
+      push(options.shown ? { role: "user", text: options.shown, prompt: request } : { role: "user", text: request });
 
       const history: ChatMessage[] = earlier
         .filter((m) => m.role !== "error" && m.text.trim() !== "")
         .slice(-HISTORY)
-        .map((m) => ({ role: m.role === "user" ? "user" : "assistant", content: m.text }));
+        .map((m) => ({ role: m.role === "user" ? "user" : "assistant", content: historyText(m) }));
       const selected = ed.selection.length > 0 ? `\nSelected ids: ${ed.selection.join(", ")}` : "";
       const controller = new AbortController();
       abort.current = controller;
@@ -91,6 +109,7 @@ export function useAi(editor: Editor, settings: AiSettings) {
           ...history,
           { role: "user", content: `Current page:\n${describePage(ed.page)}${selected}\n\nRequest: ${request}` },
         ];
+        const pageId = ed.page.id;
         let answer = await chat(s, conversation, controller.signal);
         let limit = s.maxTokens;
         if (answer.truncated && limit > 0 && limit < RETRY_TOKENS) {
@@ -107,7 +126,9 @@ export function useAi(editor: Editor, settings: AiSettings) {
         const reply = parseAiReply(answer.text);
         const cutOff = answer.truncated || reply.partial === true;
         // Work out the changes against the page as it is now.
-        const preview = applyOperations(latest.current.editor.page, reply.operations, lookupShape);
+        const current = latest.current.editor.diagram.pages.find((p) => p.id === pageId);
+        if (!current) throw new AiError("The page this request was about is gone, so the answer was not used.");
+        const preview = applyOperations(current, reply.operations, lookupShape);
         let text = reply.reply || (preview.changes.length > 0 ? "Here is what I suggest." : "(The answer was empty.)");
         if (cutOff) {
           const where = limit > 0 ? ` at the ${limit.toLocaleString()} token limit` : " by the endpoint";
@@ -125,6 +146,7 @@ export function useAi(editor: Editor, settings: AiSettings) {
             // An incomplete answer always waits for Apply.
             state: preview.changes.length === 0 ? "discarded" : s.askFirst || cutOff ? "pending" : "applied",
             commentIds: options.commentIds ?? [],
+            pageId,
           };
           if (proposal.state === "applied") applyProposal(proposal);
           message.proposal = proposal;
