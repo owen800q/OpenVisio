@@ -41,6 +41,8 @@ export const GRID = 12;
 export const MIN_ZOOM = 0.1;
 export const MAX_ZOOM = 8;
 const MIN_SIZE = 8;
+/** Space between a node's edge and its text, in pixels. */
+const TEXT_PAD = 6;
 
 const DASH: Record<string, (w: number) => string | undefined> = {
   solid: () => undefined,
@@ -58,11 +60,18 @@ const NodeView = memo(function NodeView({ node }: { node: DiagramNode }) {
   const isImage = node.type === "image";
   const isText = node.type === "text";
   const captionWidth = isImage ? Math.max(node.w, 160) : node.w;
-  const lines = node.text ? wrapText(node.text, Math.max(8, captionWidth - 12), style.fontSize, style.bold) : [];
+  const lines = node.text ? wrapText(node.text, Math.max(8, captionWidth - 2 * TEXT_PAD), style.fontSize, style.bold) : [];
   const lineHeight = style.fontSize * 1.25;
-  const top = isImage ? node.h + 4 : (node.h - lines.length * lineHeight) / 2;
+  const textHeight = lines.length * lineHeight;
+  const top = isImage
+    ? node.h + 4
+    : style.verticalAlign === "top"
+      ? TEXT_PAD
+      : style.verticalAlign === "bottom"
+        ? node.h - TEXT_PAD - textHeight
+        : (node.h - textHeight) / 2;
   const left = (node.w - captionWidth) / 2;
-  const textX = style.align === "left" ? left + 6 : style.align === "right" ? left + captionWidth - 6 : node.w / 2;
+  const textX = style.align === "left" ? left + TEXT_PAD : style.align === "right" ? left + captionWidth - TEXT_PAD : node.w / 2;
   const anchor = style.align === "left" ? "start" : style.align === "right" ? "end" : "middle";
   return (
     <g

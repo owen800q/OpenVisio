@@ -13,6 +13,7 @@ import type { SubPath } from "../geometry.js";
 
 export type Dash = "solid" | "dashed" | "dotted";
 export type Align = "left" | "center" | "right";
+export type VerticalAlign = "top" | "middle" | "bottom";
 
 export interface NodeStyle {
   /** CSS colour, or "none". */
@@ -29,6 +30,8 @@ export interface NodeStyle {
   italic: boolean;
   underline: boolean;
   align: Align;
+  /** Where the text sits in the box. Drawings saved before this existed have none: middle. */
+  verticalAlign?: VerticalAlign;
 }
 
 export interface NodeImage {
@@ -100,6 +103,7 @@ export const DEFAULT_STYLE: NodeStyle = {
   italic: false,
   underline: false,
   align: "center",
+  verticalAlign: "middle",
 };
 
 export const DEFAULT_EDGE = {

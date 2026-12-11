@@ -173,7 +173,8 @@ class Writer {
     cells.push(cell("LinePattern", hasLine ? LINE_PATTERN[node.style.dash] : 0));
     if (hasLine) cells.push(colorCell("LineColor", node.style.stroke));
     cells.push(cell("LineWeight", inch(node.style.strokeWidth)));
-    cells.push(cell("VerticalAlign", 1));
+    const vAlign = node.style.verticalAlign;
+    cells.push(cell("VerticalAlign", vAlign === "top" ? 0 : vAlign === "bottom" ? 2 : 1));
 
     let foreign = "";
     if (isPicture && media) {

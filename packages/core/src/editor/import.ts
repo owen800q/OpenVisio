@@ -98,6 +98,7 @@ function styleOf(ctx: PageContext, rs: ResolvedShape): NodeStyle {
   const bits = Number(char.get("Style")?.v ?? "0") || 0;
   const font = char.get("Font")?.v;
   const hAlign = para.get("HorzAlign")?.v ?? "1";
+  const vAlign = rs.value("VerticalAlign") ?? "1";
   return {
     fill: fillPattern === "0" ? "none" : (parseColor(ctx.doc, rs.value("FillForegnd")) ?? "#ffffff"),
     stroke: linePattern === "0" ? "none" : (parseColor(ctx.doc, rs.value("LineColor")) ?? "#000000"),
@@ -110,6 +111,7 @@ function styleOf(ctx: PageContext, rs: ResolvedShape): NodeStyle {
     italic: (bits & 2) !== 0,
     underline: (bits & 4) !== 0,
     align: hAlign === "0" || hAlign === "3" ? "left" : hAlign === "2" ? "right" : "center",
+    verticalAlign: vAlign === "0" ? "top" : vAlign === "2" ? "bottom" : "middle",
   };
 }
 
