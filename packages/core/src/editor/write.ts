@@ -161,7 +161,7 @@ class Writer {
       cell("FlipY", 0),
       cell("ResizeMode", 0),
     ];
-    const user = [userRow("OpenVisioType", node.type), userRow("OpenVisioName", node.name)];
+    const user = [userRow("OpenVisioType", node.type), userRow("OpenVisioName", node.name), userRow("OpenVisioId", node.id)];
     const media = node.image ? this.mediaFor(node.image.dataUrl) : undefined;
     if (node.image) user.push(userRow("OpenVisioImage", node.image.dataUrl));
     const isPicture = node.type === "image" && media !== undefined;
@@ -256,7 +256,7 @@ class Writer {
     return (
       `<Shape ID='${id}' NameU='Connector.${id}' Type='Shape' LineStyle='3' FillStyle='3' TextStyle='3'>` +
       cells.join("") +
-      `<Section N='User'>${userRow("OpenVisioType", "connector")}${userRow("OpenVisioRouting", edge.routing)}</Section>` +
+      `<Section N='User'>${userRow("OpenVisioType", "connector")}${userRow("OpenVisioRouting", edge.routing)}${userRow("OpenVisioId", edge.id)}</Section>` +
       `<Section N='Character'><Row IX='0'>${colorCell("Color", edge.stroke)}${cell("Size", 12 / PX_PER_INCH, " U='PT'")}</Row></Section>` +
       `<Section N='Geometry' IX='0'>${cell("NoFill", 1)}${cell("NoLine", 0)}${cell("NoShow", 0)}${cell("NoSnap", 0)}${cell("NoQuickDrag", 0)}${rows}</Section>` +
       (edge.text ? `<Text>${esc(edge.text)}</Text>` : "") +
@@ -315,6 +315,7 @@ function pageSheet(page: DiagramPage): string {
     cell("ShdwObliqueAngle", 0) +
     cell("ShdwScaleFactor", 1) +
     cell("DrawingResizeType", 1) +
+    (page.comments && page.comments.length > 0 ? `<Section N='User'>${userRow("OpenVisioComments", JSON.stringify(page.comments))}</Section>` : "") +
     `</PageSheet>`
   );
 }

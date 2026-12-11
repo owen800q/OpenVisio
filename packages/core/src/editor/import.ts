@@ -20,6 +20,7 @@ import {
   newId,
   type Dash,
   type Diagram,
+  type DiagramComment,
   type DiagramEdge,
   type DiagramNode,
   type DiagramPage,
@@ -45,7 +46,7 @@ function base64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
-function userValue(shape: Shape, name: string): string | undefined {
+function userValue(shape: Pick<Shape, "sections">, name: string): string | undefined {
   for (const section of shape.sections) {
     if (section.n !== "User" || section.del) continue;
     const row = section.rows.find((r) => r.n === name && !r.del);
@@ -85,7 +86,16 @@ interface PageContext {
   /** Visio shape id to the node that stands for it. */
   nodeByShape: Map<string, string>;
   connectors: { rs: ResolvedShape; parent: Matrix }[];
+  usedIds: Set<string>;
   imageTargets: Map<string, string>;
+}
+
+/** The id the shape had in OpenVisio, when it is still free; a new one otherwise. */
+function idOf(ctx: PageContext, shape: Shape, prefix: string): string {
+  const saved = userValue(shape, "OpenVisioId");
+  const id = saved && /^[\w-]{1,64}$/.test(saved) && !ctx.usedIds.has(saved) ? saved : newId(prefix);
+  ctx.usedIds.add(id);
+  return id;
 }
 
 function styleOf(ctx: PageContext, rs: ResolvedShape): NodeStyle {
@@ -177,7 +187,7 @@ function visit(ctx: PageContext, rs: ResolvedShape, parent: Matrix): void {
 
   const text = textOf(rs);
   const base = {
-    id: newId(),
+    id: idOf(ctx, shape, "n"),
     x: round(cx - w / 2),
     y: round(cy - h / 2),
     w: round(w),
@@ -253,7 +263,7 @@ function importConnector(ctx: PageContext, page: Page, rs: ResolvedShape, parent
   const rows = rs.geometry().reduce((count, section) => count + section.rows.length, 0);
   return {
     ...DEFAULT_EDGE,
-    id: newId("e"),
+    id: idOf(ctx, shape, "e"),
     from: glued("Begin") ?? point("BeginX", "BeginY"),
     to: glued("End") ?? point("EndX", "EndY"),
     routing:
@@ -271,6 +281,36 @@ function importConnector(ctx: PageContext, page: Page, rs: ResolvedShape, parent
   };
 }
 
+function importComments(json: string | undefined, nodeIds: Set<string>): DiagramComment[] {
+  if (!json) return [];
+  let raw: unknown;
+  try {
+    raw = JSON.parse(json);
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(raw)) return [];
+  const comments: DiagramComment[] = [];
+  for (const item of raw as Record<string, unknown>[]) {
+    if (!item || typeof item !== "object" || typeof item["text"] !== "string") continue;
+    const n = (v: unknown, fallback: number) => (typeof v === "number" && Number.isFinite(v) ? v : fallback);
+    const comment: DiagramComment = {
+      id: newId("c"),
+      n: n(item["n"], comments.length + 1),
+      kind: item["kind"] === "note" ? "note" : "ai",
+      text: item["text"],
+      x: n(item["x"], 0),
+      y: n(item["y"], 0),
+      resolved: item["resolved"] === true,
+      created: n(item["created"], 0),
+    };
+    if (typeof item["reply"] === "string") comment.reply = item["reply"];
+    if (typeof item["target"] === "string" && nodeIds.has(item["target"])) comment.target = item["target"];
+    comments.push(comment);
+  }
+  return comments;
+}
+
 function importPage(doc: VisioDocument, page: Page): DiagramPage {
   const width = page.width * PX_PER_INCH;
   const height = page.height * PX_PER_INCH;
@@ -280,11 +320,15 @@ function importPage(doc: VisioDocument, page: Page): DiagramPage {
     nodes: [],
     nodeByShape: new Map(),
     connectors: [],
+    usedIds: new Set(),
     imageTargets: new Map(getRelationships(doc.pkg, page.partName).map((r) => [r.id, r.target])),
   };
   for (const shape of page.shapes) visit(ctx, resolveShape(doc, shape), pageMatrix);
   const edges = ctx.connectors.map(({ rs, parent }) => importConnector(ctx, page, rs, parent));
-  return { id: newId("p"), name: page.name, width: round(width), height: round(height), nodes: ctx.nodes, edges };
+  const result: DiagramPage = { id: newId("p"), name: page.name, width: round(width), height: round(height), nodes: ctx.nodes, edges };
+  const comments = importComments(userValue(page.sheet, "OpenVisioComments"), new Set(ctx.nodes.map((n) => n.id)));
+  if (comments.length > 0) result.comments = comments;
+  return result;
 }
 
 export function importVsdx(doc: VisioDocument): Diagram {

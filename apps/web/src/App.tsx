@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   PX_PER_INCH,
   VsdxError,
+  commentsRequest,
   createDiagram,
   createPage,
   duplicateItems,
@@ -11,13 +12,19 @@ import {
   openVsdx,
   removeItems,
   renderPage,
+  type DiagramComment,
   type DiagramEdge,
   type DiagramNode,
   type Point,
   type VisioDocument,
 } from "@openvisio/core";
 import { Canvas, GRID, MAX_ZOOM, MIN_ZOOM, type EdgeDefaults, type Tool, type View } from "./Canvas.js";
+import { AiPanel, QUICK_PROMPTS } from "./AiPanel.js";
+import { AiSettingsDialog } from "./AiSettingsDialog.js";
+import { CommentLayer, CommentsPanel, type CommentDraft } from "./Comments.js";
 import { MenuBar, type Menu } from "./MenuBar.js";
+import { fetchServerAi, isConfigured, loadSettings, saveSettings, type AiSettings, type ServerAi } from "./ai.js";
+import { useAi } from "./useAi.js";
 import { PropertiesPanel } from "./PropertiesPanel.js";
 import { ShapesPanel } from "./ShapesPanel.js";
 import { IMAGE_TYPES, MAX_IMAGE_BYTES, buildVsdx, download, imageSize, readAsDataUrl } from "./files.js";
@@ -63,6 +70,106 @@ export function App() {
   const stageRef = useRef<HTMLDivElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const clipboard = useRef<{ nodes: DiagramNode[]; edges: DiagramEdge[]; pastes: number } | null>(null);
+
+  // ----- AI agent and comments -----
+  const [rightTab, setRightTab] = useState<"shape" | "comments" | "ai">("shape");
+  const [aiSettings, setAiSettings] = useState<AiSettings>(loadSettings);
+  const [serverAi, setServerAi] = useState<ServerAi>({ relay: false, hasKey: false, model: null });
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [showPins, setShowPins] = useState(true);
+  const [commentDraft, setCommentDraft] = useState<CommentDraft | null>(null);
+  const [activeComment, setActiveComment] = useState<string | null>(null);
+  const [aiDraft, setAiDraft] = useState<{ text: string; n: number } | null>(null);
+  const ai = useAi(editor, aiSettings);
+  const aiReady = isConfigured(aiSettings);
+  const comments = page.comments ?? [];
+  const openComments = comments.filter((c) => !c.resolved).length;
+
+  useEffect(() => {
+    let cancelled = false;
+    void fetchServerAi().then((server) => {
+      if (cancelled) return;
+      setServerAi(server);
+      setAiSettings((s) => {
+        // A server that brings its own key works without any set-up.
+        if (server.relay && server.hasKey && !isConfigured(s)) return { ...s, useRelay: true, model: s.model || (server.model ?? "") };
+        return s.useRelay && !server.relay ? { ...s, useRelay: false } : s;
+      });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const updateAiSettings = useCallback((settings: AiSettings) => {
+    setAiSettings(settings);
+    saveSettings(settings);
+  }, []);
+
+  const askAi = useCallback(
+    (prompt: string, shown: string) => {
+      setRightTab("ai");
+      if (!aiReady) setSettingsOpen(true);
+      else void ai.send(prompt, { shown });
+    },
+    [ai, aiReady],
+  );
+
+  const changeComments = useCallback(
+    (update: (comments: DiagramComment[]) => DiagramComment[]) => editor.changePage((p) => ({ ...p, comments: update(p.comments ?? []) })),
+    [editor],
+  );
+
+  const addComment = useCallback(
+    (text: string, kind: DiagramComment["kind"]) => {
+      if (!commentDraft) return;
+      const node = commentDraft.target ? page.nodes.find((n) => n.id === commentDraft.target) : undefined;
+      const comment: DiagramComment = {
+        id: newId("c"),
+        n: comments.reduce((max, c) => Math.max(max, c.n), 0) + 1,
+        kind,
+        text,
+        x: Math.round(commentDraft.point[0] - (node?.x ?? 0)),
+        y: Math.round(commentDraft.point[1] - (node?.y ?? 0)),
+        resolved: false,
+        created: Date.now(),
+      };
+      if (node) comment.target = node.id;
+      changeComments((list) => [...list, comment]);
+      setCommentDraft(null);
+      setActiveComment(comment.id);
+      setShowPins(true);
+      setRightTab("comments");
+    },
+    [changeComments, commentDraft, comments, page.nodes],
+  );
+
+  const sendComments = useCallback(
+    (ids: string[]) => {
+      const picked = new Set(ids);
+      // commentsRequest drops internal notes and resolved comments whatever was ticked.
+      const request = commentsRequest(page, comments.filter((c) => picked.has(c.id)));
+      if (request.ids.length === 0) return;
+      setRightTab("ai");
+      if (!aiReady) {
+        setSettingsOpen(true);
+        return;
+      }
+      void ai.send(request.text, { commentIds: request.ids, shown: `Apply ${request.ids.length} review ${request.ids.length === 1 ? "comment" : "comments"}` });
+    },
+    [ai, aiReady, comments, page],
+  );
+
+  const startCommenting = useCallback(() => {
+    setTool("comment");
+    setShowPins(true);
+    editor.select([]);
+  }, [editor]);
+
+  // Leaving comment mode closes a half-written comment.
+  useEffect(() => {
+    if (tool !== "comment") setCommentDraft(null);
+  }, [tool]);
 
   const setView = useCallback((update: (view: View) => View) => setViewState(update), []);
 
@@ -461,6 +568,7 @@ export function App() {
         deleteSelection();
         break;
       case "Escape":
+        setCommentDraft(null);
         editor.select([]);
         setTool("select");
         break;
@@ -548,6 +656,15 @@ export function App() {
       items: [
         { label: "Bring to front", disabled: editorOff || selection.length === 0, onSelect: () => order(true) },
         { label: "Send to back", disabled: editorOff || selection.length === 0, onSelect: () => order(false) },
+      ],
+    },
+    {
+      label: "AI",
+      items: [
+        { label: "Open the AI agent", disabled: editorOff, onSelect: () => setRightTab("ai") },
+        { label: "Add comments", disabled: editorOff, onSelect: startCommenting },
+        { label: showPins ? "Hide comment pins" : "Show comment pins", disabled: editorOff, onSelect: () => setShowPins((s) => !s) },
+        { label: "AI agent settings…", separatorBefore: true, onSelect: () => setSettingsOpen(true) },
       ],
     },
     { label: "Help", items: [{ label: "About OpenVisio", onSelect: () => setAboutOpen(true) }] },
@@ -649,6 +766,9 @@ export function App() {
           Redo
         </button>
         <span className="hint">Scroll zoom · Right-drag pan · Double-click to edit text</span>
+        <button type="button" className={`btn ai${rightTab === "ai" ? " active" : ""}`} disabled={editorOff} onClick={() => setRightTab(rightTab === "ai" ? "shape" : "ai")}>
+          ✦ AI agent
+        </button>
         <div className="zoom">
           <button type="button" className="btn" onClick={() => zoomBy(0.8)} aria-label="Zoom out">−</button>
           <span>{Math.round(zoom * 100)}%</span>
@@ -674,8 +794,31 @@ export function App() {
           </div>
         </main>
       ) : (
-        <main>
-          <ShapesPanel customShapes={customShapes} onUpload={(files) => void uploadShapes(files)} onRemoveCustom={removeCustomShape} onPlace={placeShape} />
+        <main className={rightTab === "shape" ? undefined : "wide"}>
+          <ShapesPanel
+            customShapes={customShapes}
+            onUpload={(files) => void uploadShapes(files)}
+            onRemoveCustom={removeCustomShape}
+            onPlace={placeShape}
+            header={
+              <div className="aichips">
+                <button type="button" style={{ background: "var(--ai)" }} onClick={() => askAi(QUICK_PROMPTS.review, "Review diagram")}>✦ AI review</button>
+                <button type="button" style={{ background: "#e08a00" }} onClick={() => askAi(QUICK_PROMPTS.tidy, "Tidy layout")}>Tidy layout</button>
+                <button type="button" style={{ background: "var(--primary)" }} onClick={() => askAi(QUICK_PROMPTS.fix, "Fix issues")}>AI fix</button>
+                <button
+                  type="button"
+                  style={{ background: "#1d7f49" }}
+                  onClick={() => {
+                    setRightTab("ai");
+                    if (!aiReady) setSettingsOpen(true);
+                    setAiDraft((d) => ({ text: "Draw a diagram of ", n: (d?.n ?? 0) + 1 }));
+                  }}
+                >
+                  Generate
+                </button>
+              </div>
+            }
+          />
           <div className="stage" ref={stageRef}>
             <Canvas
               editor={editor}
@@ -689,6 +832,24 @@ export function App() {
               setEditing={setEditing}
               onDropShape={addShape}
               onPointerAt={setPointer}
+              onCommentAt={(point, node) => {
+                const draft: CommentDraft = { point };
+                if (node) draft.target = node;
+                setCommentDraft(draft);
+              }}
+            />
+            <CommentLayer
+              page={page}
+              view={view}
+              showPins={showPins}
+              active={activeComment}
+              draft={commentDraft}
+              onPick={(id) => {
+                setActiveComment(id);
+                setRightTab("comments");
+              }}
+              onAdd={addComment}
+              onCancel={() => setCommentDraft(null)}
             />
             {!hasContent && restored && (
               <div className="welcome">
@@ -697,11 +858,53 @@ export function App() {
               </div>
             )}
             <div className="modebar" role="toolbar" aria-label="Pointer mode">
-              <button type="button" className={tool !== "pan" ? "on" : undefined} onClick={() => setTool("select")}>↖ Select</button>
+              <button type="button" className={tool !== "pan" && tool !== "comment" ? "on" : undefined} onClick={() => setTool("select")}>↖ Select</button>
               <button type="button" className={tool === "pan" ? "on" : undefined} onClick={() => setTool("pan")}>✋ Pan</button>
+              <button type="button" className={tool === "comment" ? "on" : undefined} onClick={() => (tool === "comment" ? setTool("select") : startCommenting())} title="Click the diagram to pin a comment">
+                💬 Comment {openComments > 0 && <i className="ct">{openComments}</i>}
+              </button>
+              {comments.length > 0 && (
+                <>
+                  <span className="sepv" />
+                  <button type="button" aria-pressed={showPins} onClick={() => setShowPins((s) => !s)} title="Show or hide comment pins">
+                    {showPins ? "👁 Pins" : "Pins off"}
+                  </button>
+                </>
+              )}
             </div>
           </div>
-          <PropertiesPanel editor={editor} onDuplicate={duplicate} onDelete={deleteSelection} onOrder={order} />
+          <aside className="right">
+            <div className="ptabs" role="tablist">
+              <button type="button" role="tab" aria-selected={rightTab === "shape"} className={rightTab === "shape" ? "on" : undefined} onClick={() => setRightTab("shape")}>Shape</button>
+              <button type="button" role="tab" aria-selected={rightTab === "comments"} className={rightTab === "comments" ? "on" : undefined} onClick={() => setRightTab("comments")}>
+                Comments{comments.length > 0 ? ` · ${comments.length}` : ""}
+              </button>
+              <button type="button" role="tab" aria-selected={rightTab === "ai"} className={rightTab === "ai" ? "on" : undefined} onClick={() => setRightTab("ai")}>✦ AI</button>
+            </div>
+            {rightTab === "shape" && <PropertiesPanel editor={editor} onDuplicate={duplicate} onDelete={deleteSelection} onOrder={order} />}
+            {rightTab === "comments" && (
+              <CommentsPanel
+                comments={comments}
+                active={activeComment}
+                aiReady={aiReady}
+                aiBusy={ai.busy}
+                onPick={setActiveComment}
+                onChange={changeComments}
+                onSend={sendComments}
+                onStartCommenting={startCommenting}
+              />
+            )}
+            {rightTab === "ai" && (
+              <AiPanel
+                ai={ai}
+                settings={aiSettings}
+                pageSummary={`${page.nodes.length} ${page.nodes.length === 1 ? "shape" : "shapes"}, ${page.edges.length} ${page.edges.length === 1 ? "link" : "links"}`}
+                hasSelection={selection.length > 0}
+                onOpenSettings={() => setSettingsOpen(true)}
+                draft={aiDraft}
+              />
+            )}
+          </aside>
         </main>
       )}
 
@@ -748,6 +951,7 @@ export function App() {
         </div>
       )}
       {dragOver && <div className="drop-hint">Drop a .vsdx file to open it</div>}
+      {settingsOpen && <AiSettingsDialog settings={aiSettings} server={serverAi} onSave={updateAiSettings} onClose={() => setSettingsOpen(false)} />}
       {aboutOpen && (
         <div className="dim" onMouseDown={() => setAboutOpen(false)}>
           <div className="dialog" role="dialog" aria-label="About OpenVisio" onMouseDown={(e) => e.stopPropagation()}>
@@ -755,7 +959,7 @@ export function App() {
               <img src="./favicon.svg" width={28} height={28} alt="" /> OpenVisio {__APP_VERSION__}
             </h3>
             <p>Draw diagrams in the browser and save them as Microsoft Visio .vsdx files.</p>
-            <p>Your drawing and your own shapes are kept in this browser only. Nothing is uploaded.</p>
+            <p>Your drawing and your own shapes are kept in this browser only. Nothing is uploaded, except what you send to the AI endpoint you set up yourself.</p>
             <p className="muted">Open source under the MIT License. Not affiliated with Microsoft.</p>
             <div className="dfoot">
               <button type="button" className="btn primary" onClick={() => setAboutOpen(false)}>Close</button>

@@ -17,17 +17,22 @@ Early, and usable for simple diagrams.
 - Fill, line and text settings; several pages per drawing
 - **Save** downloads a `.vsdx` file. The drawing in progress is also kept in the browser, so a reload does not lose it.
 
+**AI agent and comments**
+
+- An AI agent that reviews the diagram and proposes changes you apply with one click. It works with any OpenAI-compatible endpoint: a cloud service, or a model on your own network such as Ollama or LM Studio. See [AI agent](#ai-agent).
+- Comment mode: pin comments on the diagram. Mark each one **For AI** and send them to the agent in one batch, or **Internal note** to keep a remark that is never sent anywhere.
+
 **View**
 
 - Opens `.vsdx`, `.vsdm`, `.vssx` and `.vstx` files, by file picker or drag and drop
 - Files made in Visio are shown as they are: shapes, groups, connectors, text, colours, line styles and embedded PNG/JPEG images, with master shapes and style sheets resolved
 - **Edit a copy** turns such a file into an editable drawing. This is a simplification: groups are taken apart and connectors are routed again.
 
-Everything happens in the browser; nothing is uploaded.
+Everything happens in the browser; nothing is uploaded, except what you send to the AI endpoint you set up yourself.
 
 Saved files are checked by reading them back with OpenVisio's own reader. They have not yet been opened in Microsoft Visio itself, so please report anything Visio complains about.
 
-Not there yet: the AI assistant and comments, export to PNG/SVG/PDF, `.vssx` stencils, grouping and alignment, theme colours, gradients, per-run text formatting, EMF/WMF images, and legacy binary `.vsd` files. See [Roadmap](#roadmap).
+Not there yet: export to PNG/SVG/PDF, `.vssx` stencils, grouping and alignment, theme colours, gradients, per-run text formatting, EMF/WMF images, and legacy binary `.vsd` files. See [Roadmap](#roadmap).
 
 ## Run it on your network
 
@@ -46,14 +51,35 @@ OpenVisio 0.1.0 is running.
   From other computers:  http://<this computer's name or IP>:8080
 ```
 
-Copy `target/release/openvisio` (`openvisio.exe` on Windows) to any machine; it needs no other files.
+Copy `target/release/openvisio` (`openvisio.exe` on Windows) to any machine; it needs no other files. On Windows, double-click `openvisio.exe`: it opens the app in your browser and keeps serving until you close its window.
 
 | Option | Environment variable | Default | Meaning |
 | --- | --- | --- | --- |
 | `--host` | `OPENVISIO_HOST` | `0.0.0.0` | Address to listen on. Use `127.0.0.1` to serve this computer only. |
 | `--port`, `-p` | `OPENVISIO_PORT` | `8080` | Port to listen on. |
 
+| `--no-open` | `OPENVISIO_NO_OPEN` | off | Windows only: do not open the app in the browser when the server starts. |
+| `--ai-url` | `OPENVISIO_AI_URL` | off | Base URL of an OpenAI-compatible API. Turns on the AI relay (see below). |
+| | `OPENVISIO_AI_KEY` | none | API key the relay adds to every request. |
+| `--ai-model` | `OPENVISIO_AI_MODEL` | none | Model the app suggests when it uses the relay. |
+
 The server has no login. Anyone who can reach the port can use the app, but diagrams stay in each person's browser and never reach the server.
+
+## AI agent
+
+![The AI agent proposing changes](docs/screenshot-ai.png)
+
+Open **✦ AI agent**, then the settings, and enter a base URL, a model and, if the service needs one, an API key. Each person's settings and key are kept in their own browser and are not part of saved drawings.
+
+With every request the agent receives the current page: shapes, their text and positions, and connectors. It answers with a list of changes, which OpenVisio checks and shows as a proposal. Nothing changes until you press **Apply all**, and Undo takes it back. Comments marked as internal notes are never included.
+
+**When the endpoint refuses browsers.** Many cloud APIs do not accept calls made straight from a web page (CORS). For those, the server can relay the requests:
+
+```sh
+OPENVISIO_AI_KEY=sk-... ./openvisio --ai-url https://api.example.com/v1 --ai-model some-model
+```
+
+The relay only ever talks to the one address given at start-up. With `OPENVISIO_AI_KEY` set, nobody needs a key of their own, and everyone who can reach the server can use that key through it, so only do this on a network you trust. Without it, each person's own key is passed along.
 
 ## Develop
 
@@ -88,13 +114,13 @@ Open a file by link with `?file=`, for a file served from the same origin: `http
 
 ### How a drawing becomes a file
 
-The editor does not edit ShapeSheets. It has its own small model (`editor/model.ts`): boxes with a geometry type, and connectors between them. `editor/write.ts` writes that model as a `.vsdx` package with plain cell values, and stores the editor's own details in `User.OpenVisio*` cells so that `editor/import.ts` can read a saved file back without loss. Pictures are saved as PNG, because Visio only shows bitmaps.
+The editor does not edit ShapeSheets. It has its own small model (`editor/model.ts`): boxes with a geometry type, and connectors between them. `editor/write.ts` writes that model as a `.vsdx` package with plain cell values, and stores the editor's own details in `User.OpenVisio*` cells so that `editor/import.ts` can read a saved file back without loss. `editor/ai.ts` holds the agent's side: what the model is told, how its answer is read and checked, and how changes are applied. Pictures are saved as PNG, because Visio only shows bitmaps.
 
 ## Roadmap
 
 1. ~~Viewer~~
 2. ~~Authoring basics, connectors and save as `.vsdx`~~ (this version)
-3. **AI assistant** that works with any OpenAI-compatible endpoint, and **comments** on the diagram
+3. ~~AI agent and comments~~ (this version)
 4. **Export** to PNG, SVG and PDF; grouping and alignment; `.vssx` stencils
 5. **Desktop app** with Tauri, from the same code
 6. **Legacy `.vsd` import**
