@@ -4,7 +4,7 @@ import type { Ai } from "./useAi.js";
 
 export const QUICK_PROMPTS = {
   review: "Review this diagram. List problems such as dead ends, missing steps, decision branches without labels, or unclear names. Do not change anything.",
-  tidy: "Tidy the layout: align the shapes on the grid, even out the spacing and avoid crossing connectors. Keep every shape, text and connection.",
+  tidy: "Tidy the layout: align the shapes on the grid, even out the spacing and avoid crossing connectors. Keep every shape, text and connection, and keep shapes inside their containers. Use one move operation for the new positions, and list only shapes that move.",
   fix: "Find the problems in this diagram and fix them.",
   explain: "Explain what the selected shapes do in this diagram. Do not change anything.",
 } as const;

@@ -65,6 +65,30 @@ describe("parseAiReply", () => {
   });
 });
 
+describe("parseAiReply with real-world answers", () => {
+  const answer = { reply: "Tidied.", operations: [{ op: "move", items: [["a", 96, 120], ["b", 96, 264]] }, { op: "update_node", id: "a", text: "x" }] };
+
+  it("reads JSON after prose and after a <think> section with braces in it", () => {
+    const r = parseAiReply(`<think>Maybe {"op": ...} hmm {</think>I'll tidy the layout {by aligning}.\n\n${JSON.stringify(answer)}`);
+    expect(r.partial).toBeUndefined();
+    expect(r.reply).toBe("Tidied.");
+    expect(r.operations).toEqual([{ op: "move", items: [{ id: "a", x: 96, y: 120 }, { id: "b", x: 96, y: 264 }] }, { op: "update_node", id: "a", text: "x" }]);
+  });
+
+  it("keeps the complete operations of an answer that was cut off", () => {
+    const full = JSON.stringify(answer);
+    const cut = full.slice(0, full.indexOf('["b"') + 8);
+    const r = parseAiReply(`Here you go:\n${cut}`);
+    expect(r.partial).toBe(true);
+    expect(r.reply).toBe("Tidied.");
+    expect(r.operations).toEqual([{ op: "move", items: [{ id: "a", x: 96, y: 120 }] }]);
+  });
+
+  it("uses the prose as the reply when the JSON has none", () => {
+    expect(parseAiReply('Moving A.\n```json\n{"operations":[{"op":"delete","id":"a"}]}\n```').reply).toBe("Moving A.");
+  });
+});
+
 describe("applyOperations", () => {
   it("adds shapes and connectors, resolving the model's own ids", () => {
     const { page: next, changes, skipped } = applyOperations(
@@ -233,6 +257,20 @@ describe("containers", () => {
     // The loose end on the zone moves; the end on the LAN stays.
     expect(next.edges.find((e) => e.id === "e2")).toMatchObject({ from: { x: 720, y: 156 }, to: { x: 576, y: 204 } });
     expect(changes[0]!.text).toContain("with the 2 shapes inside");
+  });
+
+  it("moves many shapes at once; contents positioned in the same answer go where they are told", () => {
+    const { page: next, changes } = applyOperations(
+      zoned(),
+      [{ op: "move", items: [{ id: "web", x: 120, y: 144 }, { id: "zone", x: 96, y: 96 }, { id: "lan", x: 744, y: 168 }] }],
+      lookup,
+    );
+    expect(next.nodes.find((n) => n.id === "web")).toMatchObject({ x: 120, y: 144 });
+    // Mail was not placed, so it travels with the zone.
+    expect(next.nodes.find((n) => n.id === "mail")).toMatchObject({ x: 360, y: 168 });
+    // The loose connector follows both of its shapes.
+    expect(next.edges.find((e) => e.id === "e2")).toMatchObject({ from: { x: 744, y: 204 }, to: { x: 576, y: 204 } });
+    expect(changes).toEqual([{ kind: "change", text: "Move 3 shapes" }]);
   });
 
   it("names the container in comments", () => {
