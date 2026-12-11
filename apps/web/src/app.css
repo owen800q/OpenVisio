@@ -285,3 +285,15 @@ footer { display: flex; align-items: stretch; background: var(--bar2); border-to
   main { grid-template-columns: 220px minmax(0, 1fr) 236px; }
   .pages { padding-left: 220px; }
 }
+
+/* Pictures attached to AI agent messages. */
+.aifoot.drop { outline: 2px dashed var(--ai); outline-offset: -4px; background: #f6f2fd; }
+.aifoot .attach { display: flex; gap: 6px; flex-wrap: wrap; }
+.aifoot .thumb { position: relative; width: 56px; height: 56px; border: 1px solid var(--line); border-radius: 4px; overflow: hidden; background: #fff; }
+.aifoot .thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.aifoot .thumb button { position: absolute; top: 2px; right: 2px; width: 18px; height: 18px; border: 0; border-radius: 50%; background: rgba(0, 0, 0, 0.6); color: #fff; font-size: 12px; line-height: 18px; padding: 0; cursor: pointer; }
+.aifoot .row2.warn { color: #8f1d1d; }
+.ta .clip { width: 34px; height: 58px; border: 1px solid var(--line); border-radius: 3px; background: #fff; cursor: pointer; font-size: 16px; padding: 0; }
+.ta .clip:disabled { opacity: 0.45; cursor: default; }
+.msgimgs { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; margin-bottom: 4px; }
+.msgimgs img { max-width: 160px; max-height: 120px; border-radius: 4px; border: 1px solid var(--line); }

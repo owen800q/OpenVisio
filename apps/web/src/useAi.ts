@@ -24,6 +24,8 @@ export interface AiMessage {
   prompt?: string;
   /** The model's own reply, without notes the app added for the person. */
   reply?: string;
+  /** Images the person attached, as data: URLs. */
+  images?: string[];
   proposal?: Proposal;
 }
 
@@ -45,7 +47,12 @@ const HISTORY = 8;
  * so the history never shows it a prose way of "making" changes to copy.
  */
 function historyText(m: AiMessage): string {
-  if (m.role === "user") return m.prompt ?? m.text;
+  if (m.role === "user") {
+    const text = m.prompt ?? m.text;
+    // Earlier images are not sent again, to keep requests small; the model is told they were there.
+    const n = m.images?.length ?? 0;
+    return n > 0 ? `${text}\n[The person attached ${n === 1 ? "an image" : `${n} images`} to this message.]` : text;
+  }
   const p = m.proposal;
   let budget = HISTORY_ITEMS;
   const operations = !p || p.state === "discarded"
@@ -58,6 +65,12 @@ function historyText(m: AiMessage): string {
         return [{ op: "move", items: items.map((i) => [i.id, Math.round(i.x), Math.round(i.y)]) }];
       });
   return JSON.stringify({ reply: m.reply ?? m.text, operations });
+}
+
+/** A message's content: text alone, or text followed by the attached images. */
+function withImages(text: string, images: string[]): ChatMessage["content"] {
+  if (images.length === 0) return text;
+  return [{ type: "text", text }, ...images.map((url) => ({ type: "image_url" as const, image_url: { url } }))];
 }
 
 /** How many operations (or moved shapes) of an earlier answer are replayed. */
@@ -108,15 +121,18 @@ export function useAi(editor: Editor, settings: AiSettings) {
   const discard = useCallback((id: number) => setProposalState(id, "discarded"), [setProposalState]);
 
   const send = useCallback(
-    async (text: string, options: { commentIds?: string[]; shown?: string } = {}) => {
-      const request = text.trim();
+    async (text: string, options: { commentIds?: string[]; shown?: string; images?: string[] } = {}) => {
+      const images = options.images ?? [];
+      const request = text.trim() || (images.length > 0 ? "Look at the attached image." : "");
       if (!request || abort.current) return;
       const { editor: ed, settings: s, messages: earlier } = latest.current;
       const push = (message: Omit<AiMessage, "id">) => setMessages((list) => [...list, { ...message, id: ++counter.current }]);
-      push(options.shown ? { role: "user", text: options.shown, prompt: request } : { role: "user", text: request });
+      const shown: Omit<AiMessage, "id"> = options.shown ? { role: "user", text: options.shown, prompt: request } : { role: "user", text: text.trim() || request };
+      if (images.length > 0) shown.images = images;
+      push(shown);
 
       const history: ChatMessage[] = earlier
-        .filter((m) => m.role !== "error" && m.text.trim() !== "")
+        .filter((m) => m.role !== "error" && (m.text.trim() !== "" || (m.images?.length ?? 0) > 0))
         .slice(-HISTORY)
         .map((m) => ({ role: m.role === "user" ? "user" : "assistant", content: historyText(m) }));
       const selected = ed.selection.length > 0 ? `\nSelected ids: ${ed.selection.join(", ")}` : "";
@@ -127,7 +143,10 @@ export function useAi(editor: Editor, settings: AiSettings) {
         const conversation: ChatMessage[] = [
           { role: "system", content: systemPrompt(AI_CATALOGUE) },
           ...history,
-          { role: "user", content: `Current page:\n${describePage(ed.page)}${selected}\n\nRequest: ${request}` },
+          {
+            role: "user",
+            content: withImages(`Current page:\n${describePage(ed.page)}${selected}\n\nRequest: ${request}`, images),
+          },
         ];
         const pageId = ed.page.id;
         let answer = await chat(s, conversation, controller.signal);
