@@ -11,6 +11,7 @@ import {
 } from "./opc.js";
 import type {
   Cell,
+  Connect,
   Layer,
   Master,
   Page,
@@ -147,10 +148,20 @@ function parseShape(el: Element): Shape {
   return shape;
 }
 
-function parseShapesPart(pkg: OpcPackage, partName: string): Shape[] {
-  const doc = readXml(pkg, partName);
-  const shapesEl = doc?.documentElement ? child(doc.documentElement, "Shapes") : undefined;
-  return shapesEl ? children(shapesEl, "Shape").map(parseShape) : [];
+function parseShapesPart(pkg: OpcPackage, partName: string): { shapes: Shape[]; connects: Connect[] } {
+  const root = readXml(pkg, partName)?.documentElement;
+  const shapesEl = root ? child(root, "Shapes") : undefined;
+  const connectsEl = root ? child(root, "Connects") : undefined;
+  return {
+    shapes: shapesEl ? children(shapesEl, "Shape").map(parseShape) : [],
+    connects: connectsEl
+      ? children(connectsEl, "Connect").map((el) => ({
+          fromSheet: el.getAttribute("FromSheet") ?? "",
+          fromCell: el.getAttribute("FromCell") ?? "",
+          toSheet: el.getAttribute("ToSheet") ?? "",
+        }))
+      : [],
+  };
 }
 
 function relId(el: Element): string | undefined {
@@ -183,7 +194,7 @@ function parseMasters(pkg: OpcPackage, mastersPart: string): Map<string, Master>
     const id = el.getAttribute("ID") ?? "";
     const partName = rels.get(relId(el) ?? "");
     if (!partName) continue;
-    const shapes = parseShapesPart(pkg, partName);
+    const { shapes } = parseShapesPart(pkg, partName);
     const shapeById = new Map<string, Shape>();
     const index = (list: Shape[]) => {
       for (const s of list) {
@@ -222,7 +233,7 @@ function parsePages(pkg: OpcPackage, pagesPart: string): Page[] {
       width: num(sheet.cells.get("PageWidth")?.v, 8.5),
       height: num(sheet.cells.get("PageHeight")?.v, 11),
       layers: parseLayers(sheet),
-      shapes: parseShapesPart(pkg, partName),
+      ...parseShapesPart(pkg, partName),
     };
     const back = attr(el, "BackPage");
     if (back !== undefined) page.backPageId = back;
