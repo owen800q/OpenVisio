@@ -56,9 +56,9 @@ function userValue(shape: Shape, name: string): string | undefined {
 }
 
 function dashOf(pattern: string): Dash {
-  if (pattern === "1" || pattern === "0") return "solid";
   if (pattern === "3" || pattern === "10") return "dotted";
-  return "dashed";
+  // Anything that is not a plain pattern number ("Themed", a missing value) is drawn solid.
+  return /^\d+$/.test(pattern) && Number(pattern) > 1 ? "dashed" : "solid";
 }
 
 function hasArrow(value: string | undefined): boolean {
@@ -256,7 +256,12 @@ function importConnector(ctx: PageContext, page: Page, rs: ResolvedShape, parent
     id: newId("e"),
     from: glued("Begin") ?? point("BeginX", "BeginY"),
     to: glued("End") ?? point("EndX", "EndY"),
-    routing: savedRouting === "straight" || savedRouting === "orthogonal" ? savedRouting : rows > 2 ? "orthogonal" : "straight",
+    routing:
+      savedRouting === "straight" || savedRouting === "orthogonal"
+        ? savedRouting
+        : rows > 2 || rs.value("ObjType") === "2" || /connector/i.test(shape.name ?? rs.master?.name ?? "")
+          ? "orthogonal"
+          : "straight",
     text: textOf(rs),
     stroke: parseColor(ctx.doc, rs.value("LineColor")) ?? "#000000",
     strokeWidth: round(Math.max(0.5, rs.number("LineWeight", 0.75 / 72) * PX_PER_INCH)),

@@ -1,0 +1,83 @@
+/** The shapes offered in the left panel. */
+import { DEFAULT_STYLE, newId, type DiagramNode, type NodeStyle } from "@openvisio/core";
+import { NETWORK_ICONS } from "./networkIcons.js";
+
+export interface ShapeDef {
+  key: string;
+  name: string;
+  category: string;
+  /** Geometry type of the node this creates. */
+  type: string;
+  w: number;
+  h: number;
+  style?: Partial<NodeStyle>;
+  text?: string;
+  /** Picture for image shapes, as a `data:` URL. */
+  image?: string;
+  /** Extra words the search matches. */
+  keywords?: string;
+}
+
+const BLUE = { fill: "#dbe9f7", stroke: "#177dcc" };
+const ORANGE = { fill: "#fde7c7", stroke: "#e08a00" };
+const GREEN = { fill: "#d8f0e0", stroke: "#22995a" };
+const PURPLE = { fill: "#ece1f7", stroke: "#8a4fc9" };
+const RED = { fill: "#fadcdc", stroke: "#d64545" };
+const NO_BODY = { fill: "none", stroke: "none" };
+
+function svgDataUrl(svg: string): string {
+  return `data:image/svg+xml;base64,${btoa(svg)}`;
+}
+
+export const BUILT_IN: ShapeDef[] = [
+  { key: "flow-process", name: "Process", category: "Flowchart", type: "rect", w: 144, h: 72, style: BLUE },
+  { key: "flow-decision", name: "Decision", category: "Flowchart", type: "diamond", w: 144, h: 96, style: ORANGE },
+  { key: "flow-terminator", name: "Start / End", category: "Flowchart", type: "terminator", w: 144, h: 48, style: GREEN, keywords: "terminator" },
+  { key: "flow-data", name: "Data", category: "Flowchart", type: "parallelogram", w: 144, h: 60, style: PURPLE, keywords: "input output" },
+  { key: "flow-document", name: "Document", category: "Flowchart", type: "document", w: 144, h: 72, style: RED },
+  { key: "flow-subprocess", name: "Subprocess", category: "Flowchart", type: "subprocess", w: 144, h: 60, keywords: "predefined" },
+  { key: "flow-database", name: "Data store", category: "Flowchart", type: "cylinder", w: 96, h: 96, style: BLUE, keywords: "database cylinder" },
+  { key: "basic-rect", name: "Rectangle", category: "Basic", type: "rect", w: 144, h: 96, keywords: "box square" },
+  { key: "basic-rounded", name: "Rounded rectangle", category: "Basic", type: "rounded", w: 144, h: 96 },
+  { key: "basic-ellipse", name: "Ellipse", category: "Basic", type: "ellipse", w: 120, h: 96, keywords: "circle oval" },
+  { key: "basic-triangle", name: "Triangle", category: "Basic", type: "triangle", w: 120, h: 96 },
+  { key: "basic-hexagon", name: "Hexagon", category: "Basic", type: "hexagon", w: 144, h: 96 },
+  { key: "basic-text", name: "Text", category: "Basic", type: "text", w: 144, h: 36, text: "Text", style: NO_BODY, keywords: "label" },
+  ...NETWORK_ICONS.map(
+    (icon): ShapeDef => ({
+      key: `icon-${icon.id}`,
+      name: icon.name,
+      category: icon.cat,
+      type: "image",
+      w: 64,
+      h: 64,
+      text: icon.name,
+      style: NO_BODY,
+      image: svgDataUrl(icon.svg),
+      keywords: `${icon.zh} ${icon.id}`,
+    }),
+  ),
+];
+
+export const CATEGORIES: string[] = [...new Set(BUILT_IN.map((s) => s.category))];
+
+/** Data-transfer type used when dragging a shape from the panel. */
+export const DRAG_TYPE = "application/x-openvisio-shape";
+
+/** A new node for a shape definition, centred on a page point. */
+export function createNode(def: ShapeDef, cx: number, cy: number): DiagramNode {
+  const node: DiagramNode = {
+    id: newId(),
+    type: def.type,
+    name: def.name,
+    x: Math.round(cx - def.w / 2),
+    y: Math.round(cy - def.h / 2),
+    w: def.w,
+    h: def.h,
+    angle: 0,
+    text: def.text ?? "",
+    style: { ...DEFAULT_STYLE, ...def.style },
+  };
+  if (def.image) node.image = { dataUrl: def.image };
+  return node;
+}

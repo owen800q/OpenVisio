@@ -1,389 +1,764 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { openVsdx, renderPage, VsdxError, type VisioDocument } from "@openvisio/core";
-import { Icon } from "./Icon.js";
+import {
+  PX_PER_INCH,
+  VsdxError,
+  createDiagram,
+  createPage,
+  duplicateItems,
+  importVsdx,
+  isNodeEnd,
+  newId,
+  openVsdx,
+  removeItems,
+  renderPage,
+  type DiagramEdge,
+  type DiagramNode,
+  type Point,
+  type VisioDocument,
+} from "@openvisio/core";
+import { Canvas, GRID, MAX_ZOOM, MIN_ZOOM, type EdgeDefaults, type Tool, type View } from "./Canvas.js";
 import { MenuBar, type Menu } from "./MenuBar.js";
+import { PropertiesPanel } from "./PropertiesPanel.js";
+import { ShapesPanel } from "./ShapesPanel.js";
+import { IMAGE_TYPES, MAX_IMAGE_BYTES, buildVsdx, download, imageSize, readAsDataUrl } from "./files.js";
+import { BUILT_IN, createNode, type ShapeDef } from "./shapes.js";
+import { loadCustomShapes, loadWork, saveCustomShapes, saveWork, type CustomShape } from "./storage.js";
+import { useEditor } from "./store.js";
 
-const ZOOM_STEPS = [0.1, 0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4, 6, 8];
-const MIN_ZOOM = 0.05;
-const MAX_ZOOM = 16;
+const NEW_NAME = "Drawing1.vsdx";
 
-interface OpenFile {
+interface ViewerFile {
   name: string;
   doc: VisioDocument;
+  pageIndex: number;
 }
 
-function clampZoom(zoom: number): number {
-  return Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, zoom));
+/** Was every shape in this file written by OpenVisio? Then it can be edited without loss. */
+function isOwnFile(doc: VisioDocument): boolean {
+  return doc.pages.every((p) => p.shapes.every((s) => s.sections.some((sec) => sec.n === "User" && sec.rows.some((r) => r.n === "OpenVisioType"))));
+}
+
+function isTyping(target: EventTarget | null): boolean {
+  return target instanceof HTMLElement && (/^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName) || target.isContentEditable);
 }
 
 export function App() {
-  const [file, setFile] = useState<OpenFile | null>(null);
-  const [pageIndex, setPageIndex] = useState(0);
-  const [zoom, setZoomValue] = useState(1);
-  // While true, the page is kept fitted to the window; any manual zoom turns it off.
-  const [fitMode, setFitMode] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [status, setStatus] = useState("Ready.");
-  const [dragOver, setDragOver] = useState(false);
+  const editor = useEditor();
+  const { page, selection } = editor;
+  const [fileName, setFileName] = useState(NEW_NAME);
+  const [tool, setTool] = useState<Tool>("select");
+  const [view, setViewState] = useState<View>({ zoom: 1, x: 40, y: 40 });
+  const [showGrid, setShowGrid] = useState(true);
+  const [edgeDefaults, setEdgeDefaults] = useState<EdgeDefaults>({ routing: "orthogonal", dash: "solid", endArrow: true });
+  const [editing, setEditing] = useState<string | null>(null);
+  const [customShapes, setCustomShapes] = useState<CustomShape[]>([]);
+  const [viewer, setViewer] = useState<ViewerFile | null>(null);
+  const [viewerZoom, setViewerZoom] = useState(1);
+  const [notice, setNotice] = useState<string | null>(null);
   const [aboutOpen, setAboutOpen] = useState(false);
-  const inputRef = useRef<HTMLInputElement>(null);
-  const viewportRef = useRef<HTMLDivElement>(null);
+  const [saved, setSaved] = useState<"idle" | "saving" | "saved" | "failed">("idle");
+  const [restored, setRestored] = useState(false);
+  const [pointer, setPointer] = useState<Point | null>(null);
+  const [dragOver, setDragOver] = useState(false);
+  const stageRef = useRef<HTMLDivElement>(null);
+  const fileRef = useRef<HTMLInputElement>(null);
+  const clipboard = useRef<{ nodes: DiagramNode[]; edges: DiagramEdge[]; pastes: number } | null>(null);
 
-  // Background pages are drawn behind the pages that use them, not listed as tabs.
-  const pages = useMemo(() => {
-    if (!file) return [];
-    const foreground = file.doc.pages.filter((p) => !p.background);
-    return foreground.length > 0 ? foreground : file.doc.pages;
-  }, [file]);
-  const page = pages[pageIndex];
+  const setView = useCallback((update: (view: View) => View) => setViewState(update), []);
 
+  // ----- view -----
+  const fitView = useCallback((width: number, height: number) => {
+    const stage = stageRef.current;
+    if (!stage) return;
+    const zoom = Math.min(1.5, Math.max(MIN_ZOOM, Math.min((stage.clientWidth - 64) / width, (stage.clientHeight - 64) / height)));
+    setViewState({ zoom, x: (stage.clientWidth - width * zoom) / 2, y: (stage.clientHeight - height * zoom) / 2 });
+  }, []);
+
+  const viewerPages = useMemo(() => {
+    if (!viewer) return [];
+    const foreground = viewer.doc.pages.filter((p) => !p.background);
+    return foreground.length > 0 ? foreground : viewer.doc.pages;
+  }, [viewer]);
   const rendered = useMemo(() => {
-    if (!file || !page) return null;
+    const viewerPage = viewer ? viewerPages[viewer.pageIndex] : undefined;
+    if (!viewer || !viewerPage) return null;
     try {
-      return renderPage(file.doc, page);
+      return renderPage(viewer.doc, viewerPage);
     } catch (e) {
       console.error(e);
       return null;
     }
-  }, [file, page]);
+  }, [viewer, viewerPages]);
 
-  const fitZoom = useCallback(() => {
-    const viewport = viewportRef.current;
-    if (!viewport || !rendered) return 1;
-    const margin = 48;
-    return clampZoom(
-      Math.min((viewport.clientWidth - margin) / rendered.width, (viewport.clientHeight - margin) / rendered.height),
-    );
-  }, [rendered]);
-
-  const setZoom = useCallback((value: number | ((z: number) => number)) => {
-    setFitMode(false);
-    setZoomValue(value);
-  }, []);
-  const fitPage = useCallback(() => {
-    setFitMode(true);
-    setZoomValue(fitZoom());
-  }, [fitZoom]);
-
-  const load = useCallback((name: string, bytes: Uint8Array) => {
-    try {
-      const doc = openVsdx(bytes);
-      if (doc.pages.length === 0) throw new VsdxError("The document has no pages.");
-      setFile({ name, doc });
-      setPageIndex(0);
-      setError(null);
-      setStatus(`Document ${name} opened.`);
-    } catch (e) {
-      console.error(e);
-      setError(e instanceof VsdxError ? e.message : `File ${name} could not be read.`);
-      setStatus("Error.");
+  const fit = useCallback(() => {
+    const stage = stageRef.current;
+    if (viewer && rendered && stage) {
+      setViewerZoom(Math.max(MIN_ZOOM, Math.min((stage.clientWidth - 48) / rendered.width, (stage.clientHeight - 100) / rendered.height)));
+    } else {
+      fitView(page.width, page.height);
     }
-  }, []);
+  }, [viewer, rendered, fitView, page.width, page.height]);
 
-  const loadFile = useCallback(
-    async (f: File) => {
-      if (/\.(vsd|vss|vst)$/i.test(f.name)) {
-        setError("Legacy binary .vsd files are not supported yet. Save the file as .vsdx in Visio.");
-        setStatus("Error.");
+  const zoomBy = useCallback(
+    (factor: number) => {
+      if (viewer) {
+        setViewerZoom((z) => Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, z * factor)));
         return;
       }
-      load(f.name, new Uint8Array(await f.arrayBuffer()));
+      const stage = stageRef.current;
+      const cx = (stage?.clientWidth ?? 0) / 2;
+      const cy = (stage?.clientHeight ?? 0) / 2;
+      setViewState((v) => {
+        const zoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, v.zoom * factor));
+        const k = zoom / v.zoom;
+        return { zoom, x: cx - (cx - v.x) * k, y: cy - (cy - v.y) * k };
+      });
     },
-    [load],
+    [viewer],
   );
 
-  // `?file=samples/x.vsdx` opens a file served from the same origin.
+  // Fit when another drawing, page or viewed file is shown.
+  const pageId = page.id;
+  const viewedPage = viewer ? `${viewer.name}:${viewer.pageIndex}` : "";
   useEffect(() => {
-    const param = new URLSearchParams(window.location.search).get("file");
-    if (!param) return;
-    const url = new URL(param, window.location.href);
-    if (url.origin !== window.location.origin) {
-      setError("Only files on this server can be opened by link.");
-      return;
-    }
-    let cancelled = false;
-    setStatus("Loading…");
-    fetch(url)
-      .then((r) => {
-        if (!r.ok) throw new Error(String(r.status));
-        return r.arrayBuffer();
-      })
-      .then((buffer) => {
-        if (!cancelled) load(url.pathname.split("/").pop() || "document.vsdx", new Uint8Array(buffer));
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setError(`File ${param} could not be loaded.`);
-          setStatus("Error.");
+    fit();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pageId, viewedPage, restored]);
+
+  // ----- files -----
+  const openBytes = useCallback(
+    (name: string, bytes: Uint8Array) => {
+      try {
+        const doc = openVsdx(bytes);
+        if (doc.pages.length === 0) throw new VsdxError("The document has no pages.");
+        setEditing(null);
+        if (isOwnFile(doc)) {
+          editor.reset(importVsdx(doc));
+          setFileName(name);
+          setViewer(null);
+        } else {
+          setViewer({ name, doc, pageIndex: 0 });
         }
+        setNotice(null);
+      } catch (e) {
+        console.error(e);
+        setNotice(e instanceof VsdxError ? e.message : `File ${name} could not be read.`);
+      }
+    },
+    [editor],
+  );
+
+  const openFile = useCallback(
+    async (file: File) => {
+      if (/\.(vsd|vss|vst)$/i.test(file.name)) {
+        setNotice("Legacy binary .vsd files are not supported yet. Save the file as .vsdx in Visio.");
+        return;
+      }
+      openBytes(file.name, new Uint8Array(await file.arrayBuffer()));
+    },
+    [openBytes],
+  );
+
+  const hasContent = editor.diagram.pages.some((p) => p.nodes.length > 0 || p.edges.length > 0);
+
+  const newDrawing = useCallback(() => {
+    if (!viewer && hasContent && !window.confirm("Start a new drawing? The current drawing will be closed. Save it first if you want to keep it.")) return;
+    setViewer(null);
+    setEditing(null);
+    editor.reset(createDiagram());
+    setFileName(NEW_NAME);
+  }, [editor, hasContent, viewer]);
+
+  const save = useCallback(async () => {
+    if (viewer) return;
+    const base = fileName.trim().replace(/\.vsdx$/i, "") || "Drawing";
+    try {
+      download(await buildVsdx(editor.diagram, base), `${base}.vsdx`);
+    } catch (e) {
+      console.error(e);
+      setNotice("The file could not be saved.");
+    }
+  }, [editor.diagram, fileName, viewer]);
+
+  const editCopy = useCallback(() => {
+    if (!viewer) return;
+    editor.reset(importVsdx(viewer.doc));
+    setFileName(`${viewer.name.replace(/\.vsdx$/i, "")} (copy).vsdx`);
+    setViewer(null);
+  }, [editor, viewer]);
+
+  // Start-up: `?file=x.vsdx` opens a file from this server; otherwise the last drawing comes back.
+  const openBytesRef = useRef(openBytes);
+  openBytesRef.current = openBytes;
+  useEffect(() => {
+    let cancelled = false;
+    void loadCustomShapes().then((shapes) => {
+      if (!cancelled) setCustomShapes(shapes);
+    });
+    const param = new URLSearchParams(window.location.search).get("file");
+    if (param) {
+      const url = new URL(param, window.location.href);
+      if (url.origin !== window.location.origin) {
+        setNotice("Only files on this server can be opened by link.");
+        setRestored(true);
+      } else {
+        fetch(url)
+          .then((r) => {
+            if (!r.ok) throw new Error(String(r.status));
+            return r.arrayBuffer();
+          })
+          .then((buffer) => {
+            if (!cancelled) openBytesRef.current(url.pathname.split("/").pop() || "document.vsdx", new Uint8Array(buffer));
+          })
+          .catch(() => {
+            if (!cancelled) setNotice(`File ${param} could not be loaded.`);
+          })
+          .finally(() => {
+            if (!cancelled) setRestored(true);
+          });
+      }
+    } else {
+      void loadWork().then((work) => {
+        if (cancelled) return;
+        if (work?.diagram?.pages?.length) {
+          editor.reset(work.diagram);
+          setFileName(work.name || NEW_NAME);
+        }
+        setRestored(true);
       });
+    }
     return () => {
       cancelled = true;
     };
-  }, [load]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
-  // Fit a newly shown page into the window.
+  // Keep the drawing in this browser so a reload does not lose it.
   useEffect(() => {
-    setFitMode(true);
-  }, [file, pageIndex]);
+    if (!restored) return;
+    setSaved("saving");
+    const timer = setTimeout(() => {
+      saveWork({ name: fileName, diagram: editor.diagram }).then(
+        () => setSaved("saved"),
+        () => setSaved("failed"),
+      );
+    }, 600);
+    return () => clearTimeout(timer);
+  }, [editor.diagram, fileName, restored]);
 
-  // Keep the page fitted while the window is resized.
-  useEffect(() => {
-    const viewport = viewportRef.current;
-    if (!viewport || !fitMode || !rendered) return;
-    const refit = () => setZoomValue(fitZoom());
-    refit();
-    const observer = new ResizeObserver(refit);
-    observer.observe(viewport);
-    return () => observer.disconnect();
-  }, [fitMode, rendered, fitZoom]);
-
-  const zoomBy = useCallback(
-    (direction: 1 | -1) => {
-      setZoom((z) => {
-      const next =
-        direction > 0 ? ZOOM_STEPS.find((s) => s > z + 1e-6) : [...ZOOM_STEPS].reverse().find((s) => s < z - 1e-6);
-        return clampZoom(next ?? z);
-      });
+  // ----- shapes -----
+  const findShape = useCallback(
+    (key: string): ShapeDef | undefined => {
+      if (key.startsWith("custom-")) {
+        const shape = customShapes.find((s) => `custom-${s.id}` === key);
+        return shape && { key, name: shape.name, category: "My Shapes", type: "image", w: shape.w, h: shape.h, text: shape.name, style: { fill: "none", stroke: "none" }, image: shape.dataUrl };
+      }
+      return BUILT_IN.find((s) => s.key === key);
     },
-    [setZoom],
+    [customShapes],
   );
 
-  const openDialog = useCallback(() => inputRef.current?.click(), []);
+  const addShape = useCallback(
+    (key: string, at: Point) => {
+      const def = findShape(key);
+      if (!def) return;
+      const node = createNode(def, at[0], at[1]);
+      editor.changePage((p) => ({ ...p, nodes: [...p.nodes, node] }));
+      editor.select([node.id]);
+      setTool("select");
+    },
+    [editor, findShape],
+  );
 
-  // Keyboard shortcuts.
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      const mod = e.ctrlKey || e.metaKey;
-      if (mod && e.key.toLowerCase() === "o") {
-        e.preventDefault();
-        openDialog();
-      } else if (mod && (e.key === "=" || e.key === "+")) {
-        e.preventDefault();
-        zoomBy(1);
-      } else if (mod && e.key === "-") {
-        e.preventDefault();
-        zoomBy(-1);
-      } else if (mod && e.key === "0") {
-        e.preventDefault();
-        fitPage();
-      } else if (e.key === "PageDown") {
-        setPageIndex((i) => Math.min(pages.length - 1, i + 1));
-      } else if (e.key === "PageUp") {
-        setPageIndex((i) => Math.max(0, i - 1));
+  const placeShape = useCallback(
+    (key: string) => {
+      const stage = stageRef.current;
+      if (!stage) return;
+      const snap = (v: number) => Math.round(v / GRID) * GRID;
+      let x = snap((stage.clientWidth / 2 - view.x) / view.zoom);
+      let y = snap((stage.clientHeight / 2 - view.y) / view.zoom);
+      // Do not stack new shapes exactly on top of each other.
+      while (page.nodes.some((n) => Math.abs(n.x + n.w / 2 - x) < 2 && Math.abs(n.y + n.h / 2 - y) < 2)) {
+        x += GRID * 2;
+        y += GRID * 2;
       }
-    };
+      addShape(key, [x, y]);
+    },
+    [addShape, page.nodes, view],
+  );
+
+  const uploadShapes = useCallback(
+    async (files: File[]) => {
+      const added: CustomShape[] = [];
+      const problems: string[] = [];
+      for (const file of files) {
+        if (!IMAGE_TYPES.includes(file.type)) problems.push(`${file.name} is not a PNG, JPEG, GIF, WebP or SVG picture.`);
+        else if (file.size > MAX_IMAGE_BYTES) problems.push(`${file.name} is larger than 2 MB.`);
+        else {
+          try {
+            const dataUrl = await readAsDataUrl(file);
+            const size = await imageSize(dataUrl);
+            added.push({ id: newId("c"), name: file.name.replace(/\.[^.]+$/, "").slice(0, 24) || "Shape", dataUrl, ...size });
+          } catch {
+            problems.push(`${file.name} could not be read.`);
+          }
+        }
+      }
+      if (added.length > 0) {
+        const next = [...customShapes, ...added];
+        setCustomShapes(next);
+        saveCustomShapes(next).catch(() => setNotice("Your shapes could not be stored in this browser."));
+      }
+      if (problems.length > 0) setNotice(problems.join(" "));
+    },
+    [customShapes],
+  );
+
+  const removeCustomShape = useCallback(
+    (id: string) => {
+      const next = customShapes.filter((s) => s.id !== id);
+      setCustomShapes(next);
+      void saveCustomShapes(next);
+    },
+    [customShapes],
+  );
+
+  // ----- edit commands -----
+  const deleteSelection = useCallback(() => {
+    if (selection.length === 0) return;
+    editor.changePage((p) => removeItems(p, new Set(selection)));
+    editor.select([]);
+  }, [editor, selection]);
+
+  const insertCopies = useCallback(
+    (copy: { nodes: DiagramNode[]; edges: DiagramEdge[] }) => {
+      if (copy.nodes.length + copy.edges.length === 0) return;
+      editor.changePage((p) => ({ ...p, nodes: [...p.nodes, ...copy.nodes], edges: [...p.edges, ...copy.edges] }));
+      editor.select([...copy.nodes.map((n) => n.id), ...copy.edges.map((e) => e.id)]);
+    },
+    [editor],
+  );
+
+  const duplicate = useCallback(() => insertCopies(duplicateItems(page, new Set(selection))), [insertCopies, page, selection]);
+
+  const copy = useCallback(() => {
+    if (selection.length === 0) return;
+    clipboard.current = { ...duplicateItems(page, new Set(selection), 0), pastes: 0 };
+  }, [page, selection]);
+
+  const paste = useCallback(() => {
+    const clip = clipboard.current;
+    if (!clip) return;
+    clip.pastes += 1;
+    const all = new Set([...clip.nodes.map((n) => n.id), ...clip.edges.map((e) => e.id)]);
+    insertCopies(duplicateItems({ ...page, nodes: clip.nodes, edges: clip.edges }, all, GRID * 2 * clip.pastes));
+  }, [insertCopies, page]);
+
+  const order = useCallback(
+    (front: boolean) => {
+      const ids = new Set(selection);
+      editor.changePage((p) => {
+        const picked = p.nodes.filter((n) => ids.has(n.id));
+        const rest = p.nodes.filter((n) => !ids.has(n.id));
+        return { ...p, nodes: front ? [...rest, ...picked] : [...picked, ...rest] };
+      });
+    },
+    [editor, selection],
+  );
+
+  const nudge = useCallback(
+    (dx: number, dy: number) => {
+      const ids = new Set(selection);
+      const shift = <T extends DiagramEdge["from"]>(end: T) => (isNodeEnd(end) ? end : { x: end.x + dx, y: end.y + dy });
+      editor.changePage(
+        (p) => ({
+          ...p,
+          nodes: p.nodes.map((n) => (ids.has(n.id) ? { ...n, x: n.x + dx, y: n.y + dy } : n)),
+          edges: p.edges.map((e) => (ids.has(e.id) ? { ...e, from: shift(e.from), to: shift(e.to) } : e)),
+        }),
+        { merge: `nudge:${selection.join()}` },
+      );
+    },
+    [editor, selection],
+  );
+
+  const selectAll = useCallback(() => editor.select([...page.nodes.map((n) => n.id), ...page.edges.map((e) => e.id)]), [editor, page]);
+
+  const addPage = useCallback(() => {
+    const count = editor.diagram.pages.length;
+    editor.changeDiagram((d) => ({ ...d, pages: [...d.pages, createPage(`Page-${d.pages.length + 1}`, { width: page.width, height: page.height })] }));
+    editor.setPageIndex(count);
+  }, [editor, page.width, page.height]);
+
+  const removePage = useCallback(
+    (index: number) => {
+      if (editor.diagram.pages.length < 2) return;
+      editor.changeDiagram((d) => ({ ...d, pages: d.pages.filter((_, i) => i !== index) }));
+      editor.setPageIndex(Math.max(0, index - 1));
+    },
+    [editor],
+  );
+
+  /** Line settings apply to selected connectors and to the ones drawn next. */
+  const setLine = useCallback(
+    (patch: Partial<EdgeDefaults>) => {
+      setEdgeDefaults((d) => ({ ...d, ...patch }));
+      const ids = new Set(selection);
+      // While drawing connectors the setting is for the next one, not the one just drawn.
+      if (tool === "select" && page.edges.some((e) => ids.has(e.id))) {
+        editor.changePage((p) => ({ ...p, edges: p.edges.map((e) => (ids.has(e.id) ? { ...e, ...patch } : e)) }));
+      }
+    },
+    [editor, page.edges, selection, tool],
+  );
+
+  // ----- keyboard -----
+  const keys = useRef<(e: KeyboardEvent) => void>(() => {});
+  keys.current = (e: KeyboardEvent) => {
+    const mod = e.ctrlKey || e.metaKey;
+    const key = e.key.toLowerCase();
+    if (mod && key === "s") {
+      e.preventDefault();
+      void save();
+      return;
+    }
+    if (mod && key === "o") {
+      e.preventDefault();
+      fileRef.current?.click();
+      return;
+    }
+    if (viewer || isTyping(e.target) || editing) return;
+    if (mod) {
+      if (key === "z") {
+        e.preventDefault();
+        if (e.shiftKey) editor.redo();
+        else editor.undo();
+      } else if (key === "y") {
+        e.preventDefault();
+        editor.redo();
+      } else if (key === "a") {
+        e.preventDefault();
+        selectAll();
+      } else if (key === "d") {
+        e.preventDefault();
+        duplicate();
+      } else if (key === "c") {
+        copy();
+      } else if (key === "x") {
+        copy();
+        deleteSelection();
+      } else if (key === "v") {
+        paste();
+      }
+      return;
+    }
+    if (e.altKey) return;
+    const step = e.shiftKey ? GRID : 1;
+    switch (e.key) {
+      case "Delete":
+      case "Backspace":
+        e.preventDefault();
+        deleteSelection();
+        break;
+      case "Escape":
+        editor.select([]);
+        setTool("select");
+        break;
+      case "Enter":
+      case "F2":
+        if (selection.length === 1 && selection[0]) {
+          e.preventDefault();
+          setEditing(selection[0]);
+        }
+        break;
+      case "ArrowLeft":
+        if (selection.length) (e.preventDefault(), nudge(-step, 0));
+        break;
+      case "ArrowRight":
+        if (selection.length) (e.preventDefault(), nudge(step, 0));
+        break;
+      case "ArrowUp":
+        if (selection.length) (e.preventDefault(), nudge(0, -step));
+        break;
+      case "ArrowDown":
+        if (selection.length) (e.preventDefault(), nudge(0, step));
+        break;
+      case "v":
+        setTool("select");
+        break;
+      case "c":
+        setTool("connector");
+        break;
+      case "t":
+        setTool("text");
+        break;
+      case "h":
+        setTool("pan");
+        break;
+    }
+  };
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => keys.current(e);
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [openDialog, zoomBy, fitPage, pages.length]);
+  }, []);
 
-  // Ctrl + wheel zooms around the pointer; a passive listener cannot cancel the browser zoom.
-  useEffect(() => {
-    const viewport = viewportRef.current;
-    if (!viewport) return;
-    const onWheel = (e: WheelEvent) => {
-      if (!(e.ctrlKey || e.metaKey)) return;
-      e.preventDefault();
-      const rect = viewport.getBoundingClientRect();
-      const px = e.clientX - rect.left;
-      const py = e.clientY - rect.top;
-      setZoom((z) => {
-        const next = clampZoom(z * Math.exp(-e.deltaY * 0.0015));
-        const ratio = next / z;
-        requestAnimationFrame(() => {
-          viewport.scrollLeft = (viewport.scrollLeft + px) * ratio - px;
-          viewport.scrollTop = (viewport.scrollTop + py) * ratio - py;
-        });
-        return next;
-      });
-    };
-    viewport.addEventListener("wheel", onWheel, { passive: false });
-    return () => viewport.removeEventListener("wheel", onWheel);
-  }, [setZoom]);
-
-  // Drag with the mouse to pan.
-  const pan = useRef<{ x: number; y: number; left: number; top: number } | null>(null);
-  const onPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (e.button !== 0 && e.button !== 1) return;
-    const viewport = e.currentTarget;
-    pan.current = { x: e.clientX, y: e.clientY, left: viewport.scrollLeft, top: viewport.scrollTop };
-    viewport.setPointerCapture(e.pointerId);
-  };
-  const onPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!pan.current) return;
-    e.currentTarget.scrollLeft = pan.current.left - (e.clientX - pan.current.x);
-    e.currentTarget.scrollTop = pan.current.top - (e.clientY - pan.current.y);
-  };
-  const onPointerUp = () => {
-    pan.current = null;
-  };
-
+  // ----- menus -----
+  const editorOff = viewer !== null;
   const menus: Menu[] = [
     {
       label: "File",
-      items: [{ label: "Open…", shortcut: "Ctrl+O", onSelect: openDialog }],
+      items: [
+        { label: "New", onSelect: newDrawing },
+        { label: "Open…", shortcut: "Ctrl+O", onSelect: () => fileRef.current?.click() },
+        { label: "Save as .vsdx", shortcut: "Ctrl+S", disabled: editorOff, onSelect: () => void save() },
+      ],
+    },
+    {
+      label: "Edit",
+      items: [
+        { label: "Undo", shortcut: "Ctrl+Z", disabled: editorOff || !editor.canUndo, onSelect: editor.undo },
+        { label: "Redo", shortcut: "Ctrl+Y", disabled: editorOff || !editor.canRedo, onSelect: editor.redo },
+        { label: "Copy", shortcut: "Ctrl+C", disabled: editorOff || selection.length === 0, separatorBefore: true, onSelect: copy },
+        { label: "Paste", shortcut: "Ctrl+V", disabled: editorOff, onSelect: paste },
+        { label: "Duplicate", shortcut: "Ctrl+D", disabled: editorOff || selection.length === 0, onSelect: duplicate },
+        { label: "Delete", shortcut: "Del", disabled: editorOff || selection.length === 0, onSelect: deleteSelection },
+        { label: "Select all", shortcut: "Ctrl+A", disabled: editorOff, separatorBefore: true, onSelect: selectAll },
+      ],
     },
     {
       label: "View",
       items: [
-        { label: "Zoom In", shortcut: "Ctrl++", disabled: !rendered, onSelect: () => zoomBy(1) },
-        { label: "Zoom Out", shortcut: "Ctrl+-", disabled: !rendered, onSelect: () => zoomBy(-1) },
-        { label: "Fit Page", shortcut: "Ctrl+0", disabled: !rendered, onSelect: () => fitPage() },
-        { label: "Actual Size", disabled: !rendered, onSelect: () => setZoom(1) },
-        {
-          label: "Next Page",
-          shortcut: "PgDn",
-          separatorBefore: true,
-          disabled: pageIndex >= pages.length - 1,
-          onSelect: () => setPageIndex((i) => i + 1),
-        },
-        {
-          label: "Previous Page",
-          shortcut: "PgUp",
-          disabled: pageIndex <= 0,
-          onSelect: () => setPageIndex((i) => i - 1),
-        },
+        { label: "Zoom in", onSelect: () => zoomBy(1.25) },
+        { label: "Zoom out", onSelect: () => zoomBy(0.8) },
+        { label: "Fit page", onSelect: fit },
+        { label: showGrid ? "Hide grid" : "Show grid", disabled: editorOff, separatorBefore: true, onSelect: () => setShowGrid((g) => !g) },
+      ],
+    },
+    {
+      label: "Insert",
+      items: [
+        { label: "Text box", shortcut: "T", disabled: editorOff, onSelect: () => setTool("text") },
+        { label: "Connector", shortcut: "C", disabled: editorOff, onSelect: () => setTool("connector") },
+        { label: "New page", disabled: editorOff, separatorBefore: true, onSelect: addPage },
+      ],
+    },
+    {
+      label: "Arrange",
+      items: [
+        { label: "Bring to front", disabled: editorOff || selection.length === 0, onSelect: () => order(true) },
+        { label: "Send to back", disabled: editorOff || selection.length === 0, onSelect: () => order(false) },
       ],
     },
     { label: "Help", items: [{ label: "About OpenVisio", onSelect: () => setAboutOpen(true) }] },
   ];
 
+  const zoom = viewer ? viewerZoom : view.zoom;
+  const selectedNode = selection.length === 1 ? page.nodes.find((n) => n.id === selection[0]) : undefined;
+  const selectionText = selection.length === 0 ? "Nothing selected" : selection.length === 1 ? `1 selected · ${selectedNode?.name ?? "Connector"}` : `${selection.length} selected`;
+  const toolButton = (value: Tool, label: string, title: string) => (
+    <button type="button" className={`btn${tool === value ? " on" : ""}`} title={title} aria-pressed={tool === value} disabled={editorOff} onClick={() => setTool(value)}>
+      {label}
+    </button>
+  );
+
   return (
     <div
-      className={`sap-window ov-app${dragOver ? " ov-drag-over" : ""}`}
+      className={`app${dragOver ? " drag-over" : ""}`}
       onDragOver={(e) => {
-        e.preventDefault();
-        setDragOver(true);
+        if (e.dataTransfer.types.includes("Files")) {
+          e.preventDefault();
+          setDragOver(true);
+        }
       }}
       onDragLeave={() => setDragOver(false)}
       onDrop={(e) => {
-        e.preventDefault();
         setDragOver(false);
-        const dropped = e.dataTransfer.files[0];
-        if (dropped) void loadFile(dropped);
+        const file = e.dataTransfer.files[0];
+        if (file) {
+          e.preventDefault();
+          void openFile(file);
+        }
       }}
     >
-      <div className="sap-titlebar">
-        <Icon name="chart" size={14} />
-        <span>{file ? `OpenVisio - [${file.name}]` : "OpenVisio"}</span>
-      </div>
-      <MenuBar menus={menus} />
-      <div className="sap-toolbar">
-        <button type="button" className="sap-btn toolbar" title="Open (Ctrl+O)" onClick={openDialog}>
-          <Icon name="open" />
-          <span>Open</span>
-        </button>
-        <span className="sep" />
-        <button type="button" className="sap-btn toolbar icon-only" title="Zoom Out" disabled={!rendered} onClick={() => zoomBy(-1)}>
-          <Icon name="minus" />
-        </button>
-        <span className="ov-zoom" title="Zoom">{rendered ? `${Math.round(zoom * 100)}%` : "—"}</span>
-        <button type="button" className="sap-btn toolbar icon-only" title="Zoom In" disabled={!rendered} onClick={() => zoomBy(1)}>
-          <Icon name="plus" />
-        </button>
-        <button type="button" className="sap-btn toolbar" title="Fit Page (Ctrl+0)" disabled={!rendered} onClick={() => fitPage()}>
-          <Icon name="find" />
-          <span>Fit Page</span>
-        </button>
+      <nav className="menubar">
+        <div className="logo">
+          <img src="./favicon.svg" width={24} height={24} alt="" />
+          OpenVisio
+        </div>
+        <MenuBar menus={menus} />
+        <div className="title">
+          {viewer ? (
+            <b className="viewer-name">{viewer.name}</b>
+          ) : (
+            <input value={fileName} onChange={(e) => setFileName(e.target.value)} aria-label="File name" spellCheck={false} />
+          )}
+          <span className="saved">
+            {viewer ? "Read-only" : saved === "saved" ? "● Kept in this browser" : saved === "failed" ? "Not kept in this browser" : saved === "saving" ? "Saving…" : ""}
+          </span>
+        </div>
+        <div className="quick">
+          <button type="button" className="btn" onClick={newDrawing}>New</button>
+          <button type="button" className="btn" onClick={() => fileRef.current?.click()}>Open</button>
+          <button type="button" className="btn primary" disabled={editorOff} onClick={() => void save()} title="Download as a Visio .vsdx file">
+            Save
+          </button>
+        </div>
         <input
-          ref={inputRef}
+          ref={fileRef}
           type="file"
-          accept=".vsdx,.vsdm,.vssx,.vssm,.vstx,.vstm"
           hidden
+          accept=".vsdx,.vsdm,.vstx,.vssx,application/vnd.ms-visio.drawing"
           onChange={(e) => {
-            const picked = e.target.files?.[0];
-            if (picked) void loadFile(picked);
+            const file = e.target.files?.[0];
+            if (file) void openFile(file);
             e.target.value = "";
           }}
         />
+      </nav>
+
+      <div className="toolbar">
+        {toolButton("select", "Select", "Select and move (V)")}
+        {toolButton("connector", "Connector", "Draw connectors between shapes (C)")}
+        {toolButton("text", "Text", "Click the page to add text (T)")}
+        <button type="button" className="btn" disabled={editorOff || selection.length === 0} onClick={deleteSelection} title="Delete the selection (Del)">
+          Delete
+        </button>
+        <span className="lbl">Line</span>
+        <button type="button" className={`btn${edgeDefaults.routing === "orthogonal" ? " on" : ""}`} disabled={editorOff} onClick={() => setLine({ routing: "orthogonal" })}>
+          Orthogonal
+        </button>
+        <button type="button" className={`btn${edgeDefaults.routing === "straight" ? " on" : ""}`} disabled={editorOff} onClick={() => setLine({ routing: "straight" })}>
+          Straight
+        </button>
+        <div className="sep" />
+        <button type="button" className={`btn${edgeDefaults.dash === "solid" ? " on" : ""}`} disabled={editorOff} onClick={() => setLine({ dash: "solid" })}>
+          Solid
+        </button>
+        <button type="button" className={`btn${edgeDefaults.dash === "dashed" ? " on" : ""}`} disabled={editorOff} onClick={() => setLine({ dash: "dashed" })}>
+          Dashed
+        </button>
+        <button type="button" className={`btn${edgeDefaults.endArrow ? " on" : ""}`} disabled={editorOff} aria-pressed={edgeDefaults.endArrow} onClick={() => setLine({ endArrow: !edgeDefaults.endArrow })}>
+          → Arrow
+        </button>
+        <div className="sep" />
+        <button type="button" className="btn" disabled={editorOff || !editor.canUndo} onClick={editor.undo} title="Undo (Ctrl+Z)">
+          Undo
+        </button>
+        <button type="button" className="btn" disabled={editorOff || !editor.canRedo} onClick={editor.redo} title="Redo (Ctrl+Y)">
+          Redo
+        </button>
+        <span className="hint">Scroll zoom · Right-drag pan · Double-click to edit text</span>
+        <div className="zoom">
+          <button type="button" className="btn" onClick={() => zoomBy(0.8)} aria-label="Zoom out">−</button>
+          <span>{Math.round(zoom * 100)}%</span>
+          <button type="button" className="btn" onClick={() => zoomBy(1.25)} aria-label="Zoom in">+</button>
+          <button type="button" className="btn" onClick={fit}>Fit</button>
+        </div>
       </div>
 
-      {error && (
-        <div className="sap-message error ov-message" role="alert">
-          <Icon name="error" />
-          <span>{error}</span>
-          <span className="x" role="button" aria-label="Close" onClick={() => setError(null)}>
-            ×
-          </span>
-        </div>
-      )}
-
-      <div
-        className="ov-viewport"
-        ref={viewportRef}
-        onPointerDown={rendered ? onPointerDown : undefined}
-        onPointerMove={onPointerMove}
-        onPointerUp={onPointerUp}
-        onPointerCancel={onPointerUp}
-      >
-        {rendered ? (
-          <div className="ov-stage">
-            <div
-              className="ov-sheet"
-              style={{ width: rendered.width * zoom, height: rendered.height * zoom }}
-              dangerouslySetInnerHTML={{ __html: rendered.svg }}
+      {viewer ? (
+        <main className="viewing">
+          <div className="banner">
+            <span>
+              <b>{viewer.name}</b> was made in another app and is shown as it is. Editing works on a copy; grouped shapes are taken apart and some Visio features are simplified.
+            </span>
+            <button type="button" className="btn primary" onClick={editCopy}>Edit a copy</button>
+          </div>
+          <div className="stage viewer" ref={stageRef}>
+            {rendered ? (
+              <div className="viewer-page" style={{ width: rendered.width * viewerZoom, height: rendered.height * viewerZoom }} dangerouslySetInnerHTML={{ __html: rendered.svg }} />
+            ) : (
+              <div className="empty">This page could not be drawn.</div>
+            )}
+          </div>
+        </main>
+      ) : (
+        <main>
+          <ShapesPanel customShapes={customShapes} onUpload={(files) => void uploadShapes(files)} onRemoveCustom={removeCustomShape} onPlace={placeShape} />
+          <div className="stage" ref={stageRef}>
+            <Canvas
+              editor={editor}
+              tool={tool}
+              setTool={setTool}
+              view={view}
+              setView={setView}
+              showGrid={showGrid}
+              edgeDefaults={edgeDefaults}
+              editing={editing}
+              setEditing={setEditing}
+              onDropShape={addShape}
+              onPointerAt={setPointer}
             />
-          </div>
-        ) : (
-          <div className="ov-empty">
-            <div className="ov-empty-icon">
-              <Icon name="document" size={32} />
-            </div>
-            <div className="ov-empty-title">No Document</div>
-            <div className="ov-empty-help">Open a .vsdx file, or drop it on this window.</div>
-            <button type="button" className="sap-btn" onClick={openDialog}>
-              <Icon name="open" />
-              <span>Open…</span>
-            </button>
-          </div>
-        )}
-      </div>
-
-      {pages.length > 0 && (
-        <div className="ov-pagebar">
-          <div className="sap-tabs ov-pagetabs" role="tablist">
-            {pages.map((p, i) => (
-              <div
-                key={p.id}
-                role="tab"
-                aria-selected={i === pageIndex}
-                className={`sap-tab${i === pageIndex ? " is-active" : ""}`}
-                onClick={() => setPageIndex(i)}
-              >
-                {p.name}
+            {!hasContent && restored && (
+              <div className="welcome">
+                <b>Start your diagram</b>
+                <span>Drag a shape from the left onto the page, or open a .vsdx file.</span>
               </div>
-            ))}
+            )}
+            <div className="modebar" role="toolbar" aria-label="Pointer mode">
+              <button type="button" className={tool !== "pan" ? "on" : undefined} onClick={() => setTool("select")}>↖ Select</button>
+              <button type="button" className={tool === "pan" ? "on" : undefined} onClick={() => setTool("pan")}>✋ Pan</button>
+            </div>
           </div>
-        </div>
+          <PropertiesPanel editor={editor} onDuplicate={duplicate} onDelete={deleteSelection} onOrder={order} />
+        </main>
       )}
 
-      <div className="sap-statusbar">
-        <span>{status}</span>
-        {rendered && page && (
-          <span className="ov-status-right">
-            Page {pageIndex + 1} of {pages.length} | {rendered.shapeCount} shapes | {page.width.toFixed(2)} × {page.height.toFixed(2)} in
+      <footer>
+        <div className="pages">
+          {viewer
+            ? viewerPages.map((p, i) => (
+                <button type="button" key={p.id} className={i === viewer.pageIndex ? "on" : undefined} onClick={() => setViewer({ ...viewer, pageIndex: i })}>
+                  {p.name}
+                </button>
+              ))
+            : editor.diagram.pages.map((p, i) => (
+                <span key={p.id} className={`page-tab${i === editor.pageIndex ? " on" : ""}`}>
+                  <button type="button" onClick={() => editor.setPageIndex(i)}>{p.name || `Page ${i + 1}`}</button>
+                  {i === editor.pageIndex && editor.diagram.pages.length > 1 && (
+                    <button type="button" className="page-remove" aria-label={`Delete ${p.name}`} title="Delete this page" onClick={() => removePage(i)}>
+                      ×
+                    </button>
+                  )}
+                </span>
+              ))}
+          {!viewer && (
+            <button type="button" className="add-page" onClick={addPage}>+ Page</button>
+          )}
+        </div>
+        <div className="status">
+          {!viewer && <span>{selectionText}</span>}
+          {!viewer && pointer && (
+            <span>
+              X {(pointer[0] / PX_PER_INCH).toFixed(2)} in Y {(pointer[1] / PX_PER_INCH).toFixed(2)} in
+            </span>
+          )}
+          <span>
+            Page {(viewer ? viewer.pageIndex : editor.pageIndex) + 1} of {viewer ? viewerPages.length : editor.diagram.pages.length}
           </span>
-        )}
-      </div>
+          <span>{Math.round(zoom * 100)}%</span>
+        </div>
+      </footer>
 
+      {notice && (
+        <div className="toast" role="alert">
+          <span>{notice}</span>
+          <button type="button" className="btn" onClick={() => setNotice(null)}>Close</button>
+        </div>
+      )}
+      {dragOver && <div className="drop-hint">Drop a .vsdx file to open it</div>}
       {aboutOpen && (
-        <div className="ov-overlay" onMouseDown={() => setAboutOpen(false)}>
-          <div className="sap-dialog ov-about" role="dialog" aria-label="About OpenVisio" onMouseDown={(e) => e.stopPropagation()}>
-            <div className="sap-titlebar">
-              <Icon name="info" size={14} />
-              <span>About OpenVisio</span>
-            </div>
-            <div className="body">
-              <p>
-                <b>OpenVisio {__APP_VERSION__}</b>
-              </p>
-              <p>Viewer for Microsoft Visio .vsdx diagrams. Files are read in this browser and are not uploaded.</p>
-              <p>Apache License 2.0.</p>
-            </div>
-            <div className="footer">
-              <button type="button" className="sap-btn" onClick={() => setAboutOpen(false)}>
-                OK
-              </button>
+        <div className="dim" onMouseDown={() => setAboutOpen(false)}>
+          <div className="dialog" role="dialog" aria-label="About OpenVisio" onMouseDown={(e) => e.stopPropagation()}>
+            <h3>
+              <img src="./favicon.svg" width={28} height={28} alt="" /> OpenVisio {__APP_VERSION__}
+            </h3>
+            <p>Draw diagrams in the browser and save them as Microsoft Visio .vsdx files.</p>
+            <p>Your drawing and your own shapes are kept in this browser only. Nothing is uploaded.</p>
+            <p className="muted">Open source under the MIT License. Not affiliated with Microsoft.</p>
+            <div className="dfoot">
+              <button type="button" className="btn primary" onClick={() => setAboutOpen(false)}>Close</button>
             </div>
           </div>
         </div>

@@ -2,7 +2,7 @@
 name = "openvisio-server"
 version = "0.1.0"
 edition = "2021"
-license = "Apache-2.0"
+license = "MIT"
 description = "Single-file web server with the OpenVisio web app embedded"
 publish = false
 

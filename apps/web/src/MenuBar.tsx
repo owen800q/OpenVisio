@@ -31,27 +31,28 @@ export function MenuBar({ menus }: { menus: Menu[] }) {
   }, [open]);
 
   return (
-    <div className="sap-menubar" ref={ref} role="menubar">
+    <div className="menus" ref={ref} role="menubar">
       {menus.map((menu, i) => (
-        <span
-          key={menu.label}
-          role="menuitem"
-          aria-haspopup="true"
-          aria-expanded={open === i}
-          className={open === i ? "ov-menu-open" : undefined}
-          onMouseDown={() => setOpen(open === i ? null : i)}
-          onMouseEnter={() => open !== null && setOpen(i)}
-        >
-          {menu.label}
+        <div key={menu.label} className="menu-root" onMouseEnter={() => open !== null && setOpen(i)}>
+          <button
+            type="button"
+            role="menuitem"
+            aria-haspopup="true"
+            aria-expanded={open === i}
+            className={open === i ? "open" : undefined}
+            onClick={() => setOpen(open === i ? null : i)}
+          >
+            {menu.label}
+          </button>
           {open === i && (
-            <div className="ov-menu" role="menu" onMouseDown={(e) => e.stopPropagation()}>
+            <div className="menu-panel" role="menu">
               {menu.items.map((item) => (
                 <div key={item.label}>
-                  {item.separatorBefore && <div className="ov-menu-sep" />}
+                  {item.separatorBefore && <hr />}
                   <button
                     type="button"
                     role="menuitem"
-                    className="ov-menu-item"
+                    className="menu-item"
                     disabled={item.disabled}
                     onClick={() => {
                       setOpen(null);
@@ -59,13 +60,13 @@ export function MenuBar({ menus }: { menus: Menu[] }) {
                     }}
                   >
                     <span>{item.label}</span>
-                    {item.shortcut && <span className="ov-menu-shortcut">{item.shortcut}</span>}
+                    {item.shortcut && <span className="kbd">{item.shortcut}</span>}
                   </button>
                 </div>
               ))}
             </div>
           )}
-        </span>
+        </div>
       ))}
     </div>
   );

@@ -1,20 +1,33 @@
 # OpenVisio
 
-An open-source viewer, and soon editor, for Microsoft Visio diagrams. It runs in the browser, and one small server program puts it on your intranet.
+An open-source editor and viewer for Microsoft Visio diagrams. It runs in the browser, and one small server program puts it on your intranet.
 
-![OpenVisio showing a Visio drawing](docs/screenshot-viewer.png)
+![OpenVisio editor with a small flowchart](docs/screenshot-editor.png)
 
 ## Status
 
-Early. This first version **views** `.vsdx` files:
+Early, and usable for simple diagrams.
+
+**Draw**
+
+- Start a new drawing, drag shapes onto the page, and join them with connectors that stay attached when shapes move
+- Flowchart and basic shapes, plus a set of 78 network, cloud, server-room and CCTV icons
+- **My Shapes**: upload your own PNG, JPEG, GIF, WebP or SVG pictures and use them as shapes. They are kept in your browser.
+- Move, resize, rotate, duplicate, copy and paste, bring to front or send to back, undo and redo
+- Fill, line and text settings; several pages per drawing
+- **Save** downloads a `.vsdx` file. The drawing in progress is also kept in the browser, so a reload does not lose it.
+
+**View**
 
 - Opens `.vsdx`, `.vsdm`, `.vssx` and `.vstx` files, by file picker or drag and drop
-- Draws shapes, groups, connectors, text, colours, line styles and embedded PNG/JPEG images
-- Resolves master shapes and style sheets, so shapes dropped from stencils look right
-- Page tabs, zoom, fit to window and drag to pan
-- Files are read in the browser; nothing is uploaded
+- Files made in Visio are shown as they are: shapes, groups, connectors, text, colours, line styles and embedded PNG/JPEG images, with master shapes and style sheets resolved
+- **Edit a copy** turns such a file into an editable drawing. This is a simplification: groups are taken apart and connectors are routed again.
 
-Not there yet: creating and editing diagrams, saving, theme colours, gradients, rounded corners, per-run text formatting, EMF/WMF images, and legacy binary `.vsd` files. See [Roadmap](#roadmap).
+Everything happens in the browser; nothing is uploaded.
+
+Saved files are checked by reading them back with OpenVisio's own reader. They have not yet been opened in Microsoft Visio itself, so please report anything Visio complains about.
+
+Not there yet: the AI assistant and comments, export to PNG/SVG/PDF, `.vssx` stencils, grouping and alignment, theme colours, gradients, per-run text formatting, EMF/WMF images, and legacy binary `.vsd` files. See [Roadmap](#roadmap).
 
 ## Run it on your network
 
@@ -60,8 +73,8 @@ Open a file by link with `?file=`, for a file served from the same origin: `http
 
 | Path | What it is |
 | --- | --- |
-| `packages/core` | TypeScript library: reads the `.vsdx` package, models pages, shapes, masters and style sheets, and renders pages to SVG. No browser dependencies. |
-| `apps/web` | The web app (React + Vite), styled with the Retro design system shared with [Retro.NET](https://github.com/owen800q/Retro.NET). |
+| `packages/core` | TypeScript library: reads the `.vsdx` package, models pages, shapes, masters and style sheets, and renders pages to SVG. `src/editor` holds the editor's diagram model, connector routing, and the `.vsdx` writer and importer. No browser dependencies. |
+| `apps/web` | The web app (React + Vite). |
 | `server` | Rust program that embeds the built web app and serves it. |
 | `fixtures/vsdx` | Real Visio files used by the tests. |
 
@@ -73,19 +86,21 @@ Open a file by link with `?file=`, for a file served from the same origin: `http
 4. `geometry.ts` turns Geometry rows (lines, arcs, ellipses, Béziers, NURBS, polylines) into path segments.
 5. `render.ts` places every shape with its transform and writes SVG.
 
-The viewer draws from the values Visio cached in the file. Editing needs a ShapeSheet formula engine to recalculate them; that is the next large piece.
+### How a drawing becomes a file
+
+The editor does not edit ShapeSheets. It has its own small model (`editor/model.ts`): boxes with a geometry type, and connectors between them. `editor/write.ts` writes that model as a `.vsdx` package with plain cell values, and stores the editor's own details in `User.OpenVisio*` cells so that `editor/import.ts` can read a saved file back without loss. Pictures are saved as PNG, because Visio only shows bitmaps.
 
 ## Roadmap
 
-1. **Viewer** (this version)
-2. **Authoring basics**: new blank drawing, a basic shapes panel, select, move, resize, rotate, edit text, undo and redo
-3. **Save as `.vsdx`**, keeping parts OpenVisio does not understand untouched so Visio opens the file cleanly
-4. **Connectors and stencils**: glue, routing, opening `.vssx` stencils
+1. ~~Viewer~~
+2. ~~Authoring basics, connectors and save as `.vsdx`~~ (this version)
+3. **AI assistant** that works with any OpenAI-compatible endpoint, and **comments** on the diagram
+4. **Export** to PNG, SVG and PDF; grouping and alignment; `.vssx` stencils
 5. **Desktop app** with Tauri, from the same code
 6. **Legacy `.vsd` import**
 
 ## License
 
-[Apache License 2.0](LICENSE). Test fixtures carry their own license; see `fixtures/vsdx/README.md`.
+[MIT](LICENSE). The network icons in `apps/web/src/networkIcons.ts` are original to this project and under the same license. Test fixtures carry their own license; see `fixtures/vsdx/README.md`. The bundled IBM Plex fonts are under the SIL Open Font License.
 
 Visio is a trademark of Microsoft Corporation. OpenVisio is not affiliated with or endorsed by Microsoft.
