@@ -2,7 +2,7 @@
  * Built-in shape geometry. Each geometry returns its outline for a box of
  * `w` by `h` pixels, with the origin at the top-left corner and y down.
  */
-import type { Segment, SubPath } from "../geometry.js";
+import { roundCorners, type Segment, type SubPath } from "../geometry.js";
 import type { DiagramNode } from "./model.js";
 
 const K = 0.5522847498; // circle approximation constant for cubic Béziers
@@ -130,10 +130,19 @@ function scalePath(path: SubPath[], w: number, h: number): SubPath[] {
 }
 
 /** Outline of a node in its own box coordinates (pixels, origin top-left). */
-export function nodeOutline(node: Pick<DiagramNode, "type" | "w" | "h" | "path">): SubPath[] {
-  if (node.type === "custom" && node.path) return scalePath(node.path, node.w, node.h);
-  const geometry = GEOMETRIES[node.type] ?? GEOMETRIES["rect"];
-  return geometry ? geometry(node.w, node.h) : [];
+export function nodeOutline(
+  node: Pick<DiagramNode, "type" | "w" | "h" | "path"> & { style?: { rounding?: number | undefined } },
+  rounded = true,
+): SubPath[] {
+  let outline: SubPath[];
+  if (node.type === "custom" && node.path) outline = scalePath(node.path, node.w, node.h);
+  else {
+    const geometry = GEOMETRIES[node.type] ?? GEOMETRIES["rect"];
+    outline = geometry ? geometry(node.w, node.h) : [];
+  }
+  // Rounded corners, as Visio's Rounding cell draws them; straight outlines only.
+  const r = node.style?.rounding ?? 0;
+  return rounded && r > 0 ? outline.map((sub) => roundCorners(sub, r)) : outline;
 }
 
 /** SVG path data for sub-paths. */

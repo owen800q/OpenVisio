@@ -1,8 +1,11 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   DEFAULT_EDGE,
   DEFAULT_STYLE,
+  activeRuns,
+  fontFamily as cssFontFamily,
   hitNode,
+  layoutPieces,
   isNodeEnd,
   measureText,
   midpoint,
@@ -18,7 +21,9 @@ import {
   type DiagramNode,
   type DiagramPage,
   type EdgeEnd,
+  type FillGradient,
   type Point,
+  type TextLine,
 } from "@openvisio/core";
 import { DRAG_TYPE } from "./shapes.js";
 import type { Editor } from "./store.js";
@@ -54,15 +59,68 @@ function fontFamily(name: string): string {
   return `'${name.replace(/['"\\<>&;]/g, "")}', Calibri, 'IBM Plex Sans', sans-serif`;
 }
 
+/** SVG gradient for a node's fill, in the node's own box (y down). */
+function GradientDef({ id, gradient, w, h }: { id: string; gradient: FillGradient; w: number; h: number }) {
+  const stops = gradient.stops.map((s, i) => (
+    <stop key={i} offset={s.offset} stopColor={s.color} stopOpacity={s.opacity ?? 1} />
+  ));
+  if (gradient.kind === "radial") {
+    const [fx, fy] = gradient.origin ?? [0.5, 0.5];
+    const cx = fx * w;
+    const cy = fy * h;
+    const r = Math.max(Math.hypot(cx, cy), Math.hypot(w - cx, cy), Math.hypot(cx, h - cy), Math.hypot(w - cx, h - cy)) || 1;
+    return (
+      <radialGradient id={id} gradientUnits="userSpaceOnUse" cx={cx} cy={cy} r={r}>
+        {stops}
+      </radialGradient>
+    );
+  }
+  const a = (gradient.angle * Math.PI) / 180;
+  const dx = Math.cos(a);
+  const dy = Math.sin(a);
+  const half = Math.abs((w / 2) * dx) + Math.abs((h / 2) * dy);
+  return (
+    <linearGradient id={id} gradientUnits="userSpaceOnUse" x1={w / 2 - dx * half} y1={h / 2 - dy * half} x2={w / 2 + dx * half} y2={h / 2 + dy * half}>
+      {stops}
+    </linearGradient>
+  );
+}
+
 const NodeView = memo(function NodeView({ node }: { node: DiagramNode }) {
   const { style } = node;
-  const outline = useMemo(() => nodeOutline(node), [node.type, node.w, node.h, node.path]);
+  const gradientId = `grad${useId().replace(/[^\w-]/g, "")}`;
+  const outline = useMemo(() => nodeOutline(node), [node.type, node.w, node.h, node.path, style.rounding]);
   const isImage = node.type === "image";
   const isText = node.type === "text";
   const captionWidth = isImage ? Math.max(node.w, 160) : node.w;
-  const lines = node.text ? wrapText(node.text, Math.max(8, captionWidth - 2 * TEXT_PAD), style.fontSize, style.bold) : [];
+  const runs = activeRuns(node);
+  const maxWidth = Math.max(8, captionWidth - 2 * TEXT_PAD);
+  // Mixed formatting is laid out run by run; plain text keeps the simple path.
+  const rich: TextLine[] | undefined = useMemo(() => {
+    if (!runs) return undefined;
+    const pieces = runs.map((r) => {
+      const font = r.fontFamily ?? style.fontFamily;
+      return {
+        text: r.text,
+        format: {
+          size: r.fontSize ?? style.fontSize,
+          bold: r.bold ?? style.bold,
+          italic: r.italic ?? style.italic,
+          underline: r.underline ?? style.underline,
+          strike: false,
+          color: r.color ?? style.textColor,
+          opacity: 1,
+          font,
+          family: cssFontFamily(font),
+        },
+      };
+    });
+    return layoutPieces(pieces, maxWidth);
+  }, [runs, style, maxWidth]);
+  const lines = rich ? [] : node.text ? wrapText(node.text, maxWidth, style.fontSize, style.bold, fontFamily(style.fontFamily)) : [];
   const lineHeight = style.fontSize * 1.25;
-  const textHeight = lines.length * lineHeight;
+  const heights = rich ? rich.map((l) => l.size * 1.25) : lines.map(() => lineHeight);
+  const textHeight = heights.reduce((a, b) => a + b, 0);
   const top = isImage
     ? node.h + 4
     : style.verticalAlign === "top"
@@ -73,6 +131,14 @@ const NodeView = memo(function NodeView({ node }: { node: DiagramNode }) {
   const left = (node.w - captionWidth) / 2;
   const textX = style.align === "left" ? left + TEXT_PAD : style.align === "right" ? left + captionWidth - TEXT_PAD : node.w / 2;
   const anchor = style.align === "left" ? "start" : style.align === "right" ? "end" : "middle";
+  const fillPaint = style.gradient ? `url(#${gradientId})` : style.fill;
+  let y = top;
+  const baselines = heights.map((h, i) => {
+    const size = rich ? (rich[i]?.size ?? style.fontSize) : style.fontSize;
+    const b = y + h / 2 + size * 0.35;
+    y += h;
+    return b;
+  });
   return (
     <g
       data-id={node.id}
@@ -87,7 +153,12 @@ const NodeView = memo(function NodeView({ node }: { node: DiagramNode }) {
       ) : (
         !isText && (
           <>
-            {style.fill !== "none" && <path d={pathData(outline.filter((s) => s.closed))} fill={style.fill} fillRule="evenodd" />}
+            {style.gradient && style.fill !== "none" && (
+              <defs>
+                <GradientDef id={gradientId} gradient={style.gradient} w={node.w} h={node.h} />
+              </defs>
+            )}
+            {style.fill !== "none" && <path d={pathData(outline.filter((s) => s.closed))} fill={fillPaint} fillRule="evenodd" />}
             {style.stroke !== "none" && (
               <path
                 d={pathData(outline)}
@@ -102,7 +173,7 @@ const NodeView = memo(function NodeView({ node }: { node: DiagramNode }) {
         )
       )}
       <rect className="hit" width={node.w} height={node.h} />
-      {lines.length > 0 && (
+      {(lines.length > 0 || (rich && rich.length > 0)) && (
         <text
           className="label"
           fontFamily={fontFamily(style.fontFamily)}
@@ -112,12 +183,31 @@ const NodeView = memo(function NodeView({ node }: { node: DiagramNode }) {
           textDecoration={style.underline ? "underline" : undefined}
           fill={style.textColor}
           textAnchor={anchor}
+          xmlSpace="preserve"
         >
-          {lines.map((line, i) => (
-            <tspan key={i} x={textX} y={top + i * lineHeight + lineHeight / 2 + style.fontSize * 0.35}>
-              {line}
-            </tspan>
-          ))}
+          {rich
+            ? rich.map((line, i) =>
+                line.pieces.map((piece, j) => (
+                  <tspan
+                    key={`${i}-${j}`}
+                    x={j === 0 ? textX : undefined}
+                    y={j === 0 ? baselines[i] : undefined}
+                    fontFamily={piece.format.family}
+                    fontSize={piece.format.size}
+                    fontWeight={piece.format.bold ? 700 : 400}
+                    fontStyle={piece.format.italic ? "italic" : "normal"}
+                    textDecoration={piece.format.underline ? "underline" : "none"}
+                    fill={piece.format.color}
+                  >
+                    {piece.text}
+                  </tspan>
+                )),
+              )
+            : lines.map((line, i) => (
+                <tspan key={i} x={textX} y={baselines[i]}>
+                  {line}
+                </tspan>
+              ))}
         </text>
       )}
     </g>

@@ -23,6 +23,7 @@ import type {
   TextRun,
   VisioDocument,
 } from "./model.js";
+import { readTheme } from "./theme.js";
 
 const REL_DOCUMENT = "http://schemas.microsoft.com/visio/2010/relationships/document";
 const REL_PAGES = "http://schemas.microsoft.com/visio/2010/relationships/pages";
@@ -281,7 +282,7 @@ export function openVsdx(bytes: Uint8Array): VisioDocument {
   const pagesRel = rels.find((r) => r.type === REL_PAGES);
   const mastersRel = rels.find((r) => r.type === REL_MASTERS);
   const { styleSheets, colors } = parseDocumentPart(pkg, documentPart);
-  return {
+  const doc: VisioDocument = {
     pkg,
     pages: pagesRel ? parsePages(pkg, pagesRel.target) : [],
     masters: mastersRel ? parseMasters(pkg, mastersRel.target) : new Map(),
@@ -289,4 +290,7 @@ export function openVsdx(bytes: Uint8Array): VisioDocument {
     colors,
     hasTheme: rels.some((r) => r.type === REL_THEME),
   };
+  const theme = readTheme(pkg, documentPart);
+  if (theme) doc.theme = theme;
+  return doc;
 }

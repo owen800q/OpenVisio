@@ -1,11 +1,12 @@
 /** Renders a page to SVG markup from cached cell values. */
 import { parseColor } from "./color.js";
-import { buildGeometry, type Segment, type SubPath } from "./geometry.js";
+import { buildGeometry, roundCorners, type Segment, type SubPath } from "./geometry.js";
 import { apply, multiply, placement, type Matrix } from "./matrix.js";
 import type { Page, VisioDocument } from "./model.js";
 import { getPart, getRelationships } from "./opc.js";
 import { resolveShape, type ResolvedShape } from "./resolve.js";
-import { measureText, wrapText } from "./text.js";
+import { pageThemeContext, type ThemeContext } from "./themeval.js";
+import { layoutLines, paragraphs, type CharFormat } from "./richtext.js";
 
 /** Pixels per inch of the SVG output. */
 export const PX_PER_INCH = 96;
@@ -65,6 +66,10 @@ function base64(bytes: Uint8Array): string {
 interface Context {
   doc: VisioDocument;
   page: Page;
+  theme?: ThemeContext;
+  /** Prefix that keeps gradient ids unique when several pages share a document. */
+  idPrefix: string;
+  defCount: number;
   hiddenLayers: Set<number>;
   imageTargets: Map<string, string>;
   out: string[];
@@ -105,8 +110,7 @@ function arrowHead(tip: [number, number], from: [number, number], length: number
 function renderText(ctx: Context, rs: ResolvedShape, m: Matrix, width: number, height: number): void {
   const runs = rs.text();
   if (!runs || runs.length === 0) return;
-  const text = runs.map((r) => r.text).join("").replace(/[\r\n\u2028]+$/, "");
-  if (text.trim() === "") return;
+  if (runs.map((r) => r.text).join("").trim() === "") return;
 
   const txtWidth = rs.number("TxtWidth", width);
   const txtHeight = rs.number("TxtHeight", height);
@@ -128,41 +132,26 @@ function renderText(ctx: Context, rs: ResolvedShape, m: Matrix, width: number, h
   const [upX, upY] = apply(tm, 0, 1);
   const angle = (Math.atan2(upX - ox, -(upY - oy)) * 180) / Math.PI;
 
-  const firstRun = runs[0];
-  const char = rs.row("Character", firstRun?.cp ?? 0);
-  const para = rs.row("Paragraph", firstRun?.pp ?? 0);
-  const sizeIn = Number(char.get("Size")?.v);
-  const fontSize = (Number.isFinite(sizeIn) && sizeIn > 0 ? sizeIn : 8 / 72) * PX_PER_INCH;
-  const style = Number(char.get("Style")?.v ?? "0") || 0;
-  const bold = (style & 1) !== 0;
-  const italic = (style & 2) !== 0;
-  const underline = (style & 4) !== 0;
-  const color = parseColor(ctx.doc, char.get("Color")?.v) ?? "#000000";
-  const fontName = char.get("Font")?.v;
-  const family =
-    fontName && !/^\d+$/.test(fontName) && fontName !== "Themed"
-      ? `'${fontName.replace(/['"\\<>&]/g, "")}', Calibri, Arial, sans-serif`
-      : "Calibri, Arial, sans-serif";
-
   const margin = (name: string) => rs.number(name, 4 / 72) * PX_PER_INCH;
   const left = margin("LeftMargin");
   const right = margin("RightMargin");
   const boxW = txtWidth * PX_PER_INCH;
   const boxH = txtHeight * PX_PER_INCH;
-  const lines = wrapText(text, boxW - left - right, fontSize, bold);
-  const lineHeight = fontSize * 1.2;
-  const total = lines.length * lineHeight;
+  const alignOf = (pp: number) => {
+    const v = Number(rs.row("Paragraph", pp).get("HorzAlign")?.v ?? "1");
+    return Number.isFinite(v) ? v : 1;
+  };
+  const lines = layoutLines(paragraphs(ctx.doc, rs, PX_PER_INCH), boxW - left - right, alignOf);
+  if (lines.length === 0) return;
+  const heights = lines.map((l) => l.size * 1.2);
+  const total = heights.reduce((a, b) => a + b, 0);
 
-  const hAlign = para.get("HorzAlign")?.v ?? "1";
-  let x = (left - right) / 2;
-  let anchor = "middle";
-  if (hAlign === "0" || hAlign === "3") {
-    x = -boxW / 2 + left;
-    anchor = "start";
-  } else if (hAlign === "2") {
-    x = boxW / 2 - right;
-    anchor = "end";
-  }
+  const xOf = (align: number) =>
+    align === 0 || align === 3
+      ? { x: -boxW / 2 + left, anchor: "start" }
+      : align === 2
+        ? { x: boxW / 2 - right, anchor: "end" }
+        : { x: (left - right) / 2, anchor: "middle" };
   const vAlign = rs.value("VerticalAlign") ?? "1";
   let top = -total / 2;
   if (vAlign === "0") top = -boxH / 2 + margin("TopMargin");
@@ -174,28 +163,46 @@ function renderText(ctx: Context, rs: ResolvedShape, m: Matrix, width: number, h
   const bkgnd = rs.value("TextBkgnd");
   if (bkgnd !== undefined && bkgnd !== "0" && bkgnd !== "") {
     const fill = /^\d+$/.test(bkgnd) ? parseColor(ctx.doc, String(Number(bkgnd) - 1)) : parseColor(ctx.doc, bkgnd);
-    const w = Math.max(...lines.map((l) => measureText(l, fontSize, bold))) + 2;
+    const w = Math.max(...lines.map((l) => l.width)) + 2;
+    const { x, anchor } = xOf(lines[0]?.align ?? 1);
     const bx = anchor === "middle" ? x - w / 2 : anchor === "start" ? x - 1 : x - w + 1;
     ctx.out.push(
       `<rect class="ov-text-bg" transform="${transform}" x="${fmt(bx)}" y="${fmt(top)}" width="${fmt(w)}" height="${fmt(total)}" fill="${fill ?? "#ffffff"}"/>`,
     );
   }
 
-  const attrs = [
-    `class="ov-text"`,
-    `transform="${transform}"`,
-    `font-family="${esc(family)}"`,
-    `font-size="${fmt(fontSize)}"`,
-    `fill="${color}"`,
-    `text-anchor="${anchor}"`,
-  ];
-  if (bold) attrs.push(`font-weight="bold"`);
-  if (italic) attrs.push(`font-style="italic"`);
-  if (underline) attrs.push(`text-decoration="underline"`);
-  const spans = lines
-    .map((line, i) => `<tspan x="${fmt(x)}" y="${fmt(top + i * lineHeight + lineHeight / 2 + fontSize * 0.35)}">${esc(line)}</tspan>`)
-    .join("");
-  ctx.out.push(`<text ${attrs.join(" ")}>${spans}</text>`);
+  // The <text> element carries the most common format; pieces that differ say so.
+  const base = lines.flatMap((l) => l.pieces)[0]?.format;
+  if (!base) return;
+  const formatAttrs = (f: CharFormat, against?: CharFormat): string[] => {
+    const a: string[] = [];
+    if (!against || f.family !== against.family) a.push(`font-family="${esc(f.family)}"`);
+    if (!against || f.size !== against.size) a.push(`font-size="${fmt(f.size)}"`);
+    if (!against || f.color !== against.color) a.push(`fill="${f.color}"`);
+    if (f.opacity < 1 && (!against || f.opacity !== against.opacity)) a.push(`fill-opacity="${fmt(f.opacity)}"`);
+    if (f.bold !== (against?.bold ?? false)) a.push(`font-weight="${f.bold ? "bold" : "normal"}"`);
+    if (f.italic !== (against?.italic ?? false)) a.push(`font-style="${f.italic ? "italic" : "normal"}"`);
+    const deco = (g: CharFormat) => [g.underline ? "underline" : "", g.strike ? "line-through" : ""].filter(Boolean).join(" ");
+    if (deco(f) !== (against ? deco(against) : "")) a.push(`text-decoration="${deco(f) || "none"}"`);
+    return a;
+  };
+
+  const spans: string[] = [];
+  let y = top;
+  lines.forEach((line, i) => {
+    const h = heights[i] ?? 0;
+    const baseline = y + h / 2 + line.size * 0.35;
+    y += h;
+    if (line.pieces.length === 0) return;
+    const { x, anchor } = xOf(line.align);
+    line.pieces.forEach((piece, j) => {
+      const attrs = j === 0 ? [`x="${fmt(x)}"`, `y="${fmt(baseline)}"`, `text-anchor="${anchor}"`] : [];
+      attrs.push(...formatAttrs(piece.format, base));
+      spans.push(`<tspan${attrs.length > 0 ? " " + attrs.join(" ") : ""}>${esc(piece.text)}</tspan>`);
+    });
+  });
+  const attrs = [`class="ov-text"`, `transform="${transform}"`, `xml:space="preserve"`, ...formatAttrs(base)];
+  ctx.out.push(`<text ${attrs.join(" ")}>${spans.join("")}</text>`);
 }
 
 function renderForeign(ctx: Context, rs: ResolvedShape, m: Matrix, width: number, height: number): void {
@@ -216,6 +223,82 @@ function renderForeign(ctx: Context, rs: ResolvedShape, m: Matrix, width: number
       `<rect class="ov-unsupported" transform="${transform}" width="1" height="1" fill="#f5f8fb" stroke="#a6b4c5" stroke-dasharray="4 3" vector-effect="non-scaling-stroke"/>`,
     );
   }
+}
+
+/** Gradient stops of a shape's fill, sorted by position. */
+export function gradientStops(doc: VisioDocument, rs: ResolvedShape): { pos: number; color: string; opacity: number }[] {
+  const rows = rs.rowIndices("FillGradient");
+  const stops: { pos: number; color: string; opacity: number }[] = [];
+  rows.forEach((ix, i) => {
+    const row = rs.row("FillGradient", ix);
+    const color = parseColor(doc, row.get("GradientStopColor")?.v);
+    if (!color) return;
+    const pos = Number(row.get("GradientStopPosition")?.v);
+    const trans = Number(row.get("GradientStopColorTrans")?.v);
+    stops.push({
+      pos: Number.isFinite(pos) ? Math.max(0, Math.min(1, pos)) : rows.length > 1 ? i / (rows.length - 1) : 0,
+      color,
+      opacity: Number.isFinite(trans) ? Math.max(0, Math.min(1, 1 - trans)) : 1,
+    });
+  });
+  return stops.sort((a, b) => a.pos - b.pos);
+}
+
+/**
+ * Where a gradient runs, in the shape's local coordinates (inches, y up).
+ * Linear gradients span the bounding box along FillGradientAngle (clockwise
+ * on screen, as in Office); radial ones start at the point FillGradientDir
+ * names and reach the farthest corner.
+ */
+export function gradientGeometry(
+  dir: number,
+  angle: number,
+  width: number,
+  height: number,
+):
+  | { kind: "linear"; x1: number; y1: number; x2: number; y2: number }
+  | { kind: "radial"; cx: number; cy: number; r: number } {
+  if (dir <= 0 || !Number.isFinite(dir)) {
+    const dx = Math.cos(angle);
+    const dy = -Math.sin(angle);
+    const half = Math.abs((width / 2) * dx) + Math.abs((height / 2) * dy);
+    return {
+      kind: "linear",
+      x1: width / 2 - dx * half,
+      y1: height / 2 - dy * half,
+      x2: width / 2 + dx * half,
+      y2: height / 2 + dy * half,
+    };
+  }
+  // Origins as fractions of the box, y up: radial 1-7, rectangle 8-12.
+  const ORIGINS: Record<number, [number, number]> = {
+    1: [1, 0], 2: [0, 0], 3: [0.5, 0.5], 4: [0.5, 0], 5: [0.5, 1], 6: [1, 1], 7: [0, 1],
+    8: [1, 0], 9: [0, 0], 10: [0.5, 0.5], 11: [1, 1], 12: [0, 1],
+  };
+  const [fx, fy] = ORIGINS[Math.round(dir)] ?? [0.5, 0.5];
+  const cx = fx * width;
+  const cy = fy * height;
+  const r = Math.max(Math.hypot(cx, cy), Math.hypot(width - cx, cy), Math.hypot(cx, height - cy), Math.hypot(width - cx, height - cy));
+  return { kind: "radial", cx, cy, r: r > 0 ? r : 1 };
+}
+
+/** Emit a gradient for the shape's fill and return its id. */
+function gradientDef(ctx: Context, rs: ResolvedShape, m: Matrix, width: number, height: number): string | undefined {
+  const stops = gradientStops(ctx.doc, rs);
+  if (stops.length === 0) return undefined;
+  const id = `${ctx.idPrefix}-g${++ctx.defCount}`;
+  const g = gradientGeometry(rs.number("FillGradientDir", 0), rs.number("FillGradientAngle", 0), width, height);
+  const stopTags = stops
+    .map((s) => `<stop offset="${fmt(s.pos)}" stop-color="${s.color}"${s.opacity < 1 ? ` stop-opacity="${fmt(s.opacity)}"` : ""}/>`)
+    .join("");
+  const common = `id="${id}" gradientUnits="userSpaceOnUse" gradientTransform="matrix(${m.map((v) => String(Math.round(v * 1e4) / 1e4)).join(" ")})"`;
+  const r4 = (v: number) => String(Math.round(v * 1e4) / 1e4);
+  ctx.out.push(
+    g.kind === "linear"
+      ? `<defs><linearGradient ${common} x1="${r4(g.x1)}" y1="${r4(g.y1)}" x2="${r4(g.x2)}" y2="${r4(g.y2)}">${stopTags}</linearGradient></defs>`
+      : `<defs><radialGradient ${common} cx="${r4(g.cx)}" cy="${r4(g.cy)}" r="${r4(g.r)}">${stopTags}</radialGradient></defs>`,
+  );
+  return id;
 }
 
 function renderShape(ctx: Context, rs: ResolvedShape, parent: Matrix): void {
@@ -242,7 +325,10 @@ function renderShape(ctx: Context, rs: ResolvedShape, parent: Matrix): void {
   const name = shape.name ?? rs.master?.name;
   ctx.out.push(`<g class="ov-shape" data-shape-id="${esc(shape.id)}"${name ? ` data-name="${esc(name)}"` : ""}>`);
 
-  const geometry = buildGeometry(rs.geometry(), width, height).filter((g) => !g.noShow);
+  const rounding = rs.number("Rounding", 0);
+  const geometry = buildGeometry(rs.geometry(), width, height)
+    .filter((g) => !g.noShow)
+    .map((g) => (rounding > 0 ? { ...g, subPaths: g.subPaths.map((sub) => roundCorners(sub, rounding)) } : g));
 
   // Fill
   const fillPattern = rs.value("FillPattern") ?? "1";
@@ -264,9 +350,14 @@ function renderShape(ctx: Context, rs: ResolvedShape, parent: Matrix): void {
     if (trans > 0) attrs.push(`stroke-opacity="${fmt(1 - trans)}"`);
     return attrs.join(" ");
   };
+  const gradient =
+    fillColor !== undefined && fillSubs.length > 0 && rs.value("FillGradientEnabled") === "1"
+      ? gradientDef(ctx, rs, m, width, height)
+      : undefined;
   const fillAttrs = () => {
     const trans = rs.number("FillForegndTrans", 0);
-    return `fill="${fillColor}" fill-rule="evenodd"${trans > 0 ? ` fill-opacity="${fmt(1 - trans)}"` : ""}`;
+    const paint = gradient ? `url(#${gradient})` : fillColor;
+    return `fill="${paint}" fill-rule="evenodd"${trans > 0 && !gradient ? ` fill-opacity="${fmt(1 - trans)}"` : ""}`;
   };
 
   if (shape.type === "Foreign" || shape.foreign) renderForeign(ctx, rs, m, width, height);
@@ -313,8 +404,11 @@ function renderShape(ctx: Context, rs: ResolvedShape, parent: Matrix): void {
 function renderShapes(ctx: Context, page: Page, pageMatrix: Matrix): void {
   ctx.hiddenLayers = new Set(page.layers.filter((l) => !l.visible).map((l) => l.ix));
   ctx.imageTargets = new Map(getRelationships(ctx.doc.pkg, page.partName).map((r) => [r.id, r.target]));
-  for (const shape of page.shapes) renderShape(ctx, resolveShape(ctx.doc, shape), pageMatrix);
+  const theme = pageThemeContext(ctx.doc, page);
+  for (const shape of page.shapes) renderShape(ctx, resolveShape(ctx.doc, shape, undefined, theme), pageMatrix);
 }
+
+let renderCount = 0;
 
 export interface RenderedPage {
   svg: string;
@@ -328,7 +422,16 @@ export function renderPage(doc: VisioDocument, page: Page): RenderedPage {
   const width = page.width * PX_PER_INCH;
   const height = page.height * PX_PER_INCH;
   const pageMatrix: Matrix = [PX_PER_INCH, 0, 0, -PX_PER_INCH, 0, height];
-  const ctx: Context = { doc, page, hiddenLayers: new Set(), imageTargets: new Map(), out: [], shapeCount: 0 };
+  const ctx: Context = {
+    doc,
+    page,
+    idPrefix: `ov${++renderCount}`,
+    defCount: 0,
+    hiddenLayers: new Set(),
+    imageTargets: new Map(),
+    out: [],
+    shapeCount: 0,
+  };
 
   ctx.out.push(
     `<svg xmlns="http://www.w3.org/2000/svg" class="ov-page" viewBox="0 0 ${fmt(width)} ${fmt(height)}" width="${fmt(width)}" height="${fmt(height)}">`,

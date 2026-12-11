@@ -26,13 +26,14 @@ Early, and usable for simple diagrams.
 
 - Opens `.vsdx`, `.vsdm`, `.vssx` and `.vstx` files, by file picker or drag and drop
 - Files made in Visio are shown as they are: shapes, groups, connectors, text, colours, line styles and embedded PNG/JPEG images, with master shapes and style sheets resolved
+- Theme colours (Visio 2013 and later, including theme variants), gradient fills, rounded corners and text that mixes bold, italic, colours and sizes are drawn as Visio draws them, in the viewer and in the editor
 - **Edit a copy** turns such a file into an editable drawing. This is a simplification: groups are taken apart and connectors are routed again.
 
 Everything happens in the browser; nothing is uploaded, except what you send to the AI endpoint you set up yourself.
 
 Saved files are checked by reading them back with OpenVisio's own reader. They have not yet been opened in Microsoft Visio itself, so please report anything Visio complains about.
 
-Not there yet: export to PNG/SVG/PDF, `.vssx` stencils, grouping and alignment, theme colours, gradients, per-run text formatting, EMF/WMF images, and legacy binary `.vsd` files. See [Roadmap](#roadmap).
+Not there yet: export to PNG/SVG/PDF, `.vssx` stencils, grouping and alignment, theme effects (shadows, glow, bevels), line gradients, bullets and paragraph spacing, EMF/WMF images, and legacy binary `.vsd` files. See [Roadmap](#roadmap).
 
 ## Run it on your network
 

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { PAGE_SIZES, PX_PER_INCH, type Dash, type DiagramEdge, type DiagramNode, type NodeStyle } from "@openvisio/core";
+import { PAGE_SIZES, PX_PER_INCH, restyleNode, type Dash, type DiagramEdge, type DiagramNode, type NodeStyle } from "@openvisio/core";
 import type { Editor } from "./store.js";
 
 const FILLS = ["#dbe9f7", "#d8f0e0", "#fde7c7", "#ece1f7", "#fadcdc", "#ffffff", "#232a31"];
@@ -111,7 +111,8 @@ export function PropertiesPanel({ editor, onDuplicate, onDelete, onOrder }: Prop
 
   const patchNodes = (patch: (n: DiagramNode) => Partial<DiagramNode>, merge: string) =>
     editor.changePage((p) => ({ ...p, nodes: p.nodes.map((n) => (ids.has(n.id) ? { ...n, ...patch(n) } : n)) }), { merge: `prop:${merge}:${selection.join()}` });
-  const patchStyle = (style: Partial<NodeStyle>, merge: string) => patchNodes((n) => ({ style: { ...n.style, ...style } }), merge);
+  const patchStyle = (style: Partial<NodeStyle>, merge: string) =>
+    editor.changePage((p) => ({ ...p, nodes: p.nodes.map((n) => (ids.has(n.id) ? restyleNode(n, style) : n)) }), { merge: `prop:${merge}:${selection.join()}` });
   const patchEdges = (patch: Partial<DiagramEdge>, merge: string) =>
     editor.changePage((p) => ({ ...p, edges: p.edges.map((e) => (ids.has(e.id) ? { ...e, ...patch } : e)) }), { merge: `prop:${merge}:${selection.join()}` });
 

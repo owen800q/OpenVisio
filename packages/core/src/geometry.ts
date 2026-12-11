@@ -353,3 +353,78 @@ export function buildGeometry(sections: Section[], width: number, height: number
   }
   return paths;
 }
+
+const ROUND_KAPPA = 0.5522847498;
+
+/** Round the corners of a straight-line path, as the Rounding cell asks (radius in the units of the path). */
+export function roundCorners(sub: SubPath, radius: number): SubPath {
+  if (radius <= 0 || sub.segments.some((s) => s.k === "C")) return sub;
+  const pts = sub.segments.map((s) => [s.x, s.y] as [number, number]);
+  // Drop repeated points; a closed path repeats its start at the end.
+  const clean: [number, number][] = [];
+  for (const p of pts) {
+    const last = clean[clean.length - 1];
+    if (!last || Math.hypot(p[0] - last[0], p[1] - last[1]) > 1e-9) clean.push(p);
+  }
+  if (sub.closed && clean.length > 1) {
+    const first = clean[0] as [number, number];
+    const last = clean[clean.length - 1] as [number, number];
+    if (Math.hypot(first[0] - last[0], first[1] - last[1]) <= 1e-9) clean.pop();
+  }
+  const n = clean.length;
+  if (n < 3) return sub;
+  const at = (i: number) => clean[((i % n) + n) % n] as [number, number];
+  const corner = (i: number) => {
+    const p = at(i);
+    const a = at(i - 1);
+    const b = at(i + 1);
+    const la = Math.hypot(a[0] - p[0], a[1] - p[1]);
+    const lb = Math.hypot(b[0] - p[0], b[1] - p[1]);
+    const cut = Math.min(radius, la / 2, lb / 2);
+    const ua: [number, number] = [(a[0] - p[0]) / la, (a[1] - p[1]) / la];
+    const ub: [number, number] = [(b[0] - p[0]) / lb, (b[1] - p[1]) / lb];
+    // Straight continuations need no rounding.
+    if (Math.abs(ua[0] * ub[1] - ua[1] * ub[0]) < 1e-6) return undefined;
+    const start: [number, number] = [p[0] + ua[0] * cut, p[1] + ua[1] * cut];
+    const end: [number, number] = [p[0] + ub[0] * cut, p[1] + ub[1] * cut];
+    const k = cut * (1 - ROUND_KAPPA);
+    return {
+      start,
+      seg: {
+        k: "C" as const,
+        x1: start[0] - ua[0] * (cut - k),
+        y1: start[1] - ua[1] * (cut - k),
+        x2: end[0] - ub[0] * (cut - k),
+        y2: end[1] - ub[1] * (cut - k),
+        x: end[0],
+        y: end[1],
+      },
+    };
+  };
+  const segments: Segment[] = [];
+  if (sub.closed) {
+    for (let i = 0; i < n; i++) {
+      const c = corner(i);
+      const p = at(i);
+      const start = c ? c.start : p;
+      segments.push({ k: i === 0 ? "M" : "L", x: start[0], y: start[1] });
+      if (c) segments.push(c.seg);
+    }
+    const first = segments[0];
+    if (first) segments.push({ k: "L", x: first.x, y: first.y });
+  } else {
+    const first = at(0);
+    segments.push({ k: "M", x: first[0], y: first[1] });
+    for (let i = 1; i < n - 1; i++) {
+      const c = corner(i);
+      const p = at(i);
+      const start = c ? c.start : p;
+      segments.push({ k: "L", x: start[0], y: start[1] });
+      if (c) segments.push(c.seg);
+    }
+    const last = at(n - 1);
+    segments.push({ k: "L", x: last[0], y: last[1] });
+  }
+  return { segments, closed: sub.closed };
+}
+

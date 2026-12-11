@@ -2,7 +2,17 @@
 import { strToU8, zipSync } from "fflate";
 import type { Segment, SubPath } from "../geometry.js";
 import { nodeOutline } from "./library.js";
-import { PX_PER_INCH, type Dash, type Diagram, type DiagramEdge, type DiagramNode, type DiagramPage } from "./model.js";
+import {
+  PX_PER_INCH,
+  activeRuns,
+  type Dash,
+  type Diagram,
+  type DiagramEdge,
+  type DiagramNode,
+  type DiagramPage,
+  type FillGradient,
+  type NodeStyle,
+} from "./model.js";
 import { midpoint, routePage, type Point } from "./routing.js";
 import { DOCUMENT_XML, WINDOWS_XML } from "./template.js";
 
@@ -49,6 +59,39 @@ const LINE_PATTERN: Record<Dash, number> = { solid: 1, dashed: 2, dotted: 3 };
 
 function colorCell(name: string, color: string): string {
   return /^#[0-9a-f]{6}$/i.test(color) ? cell(name, color.toLowerCase()) : "";
+}
+
+/** Radial gradient starts Visio knows (FillGradientDir 1 to 7), as fractions of the box from the top-left. */
+const RADIAL_ORIGINS: [number, number, number][] = [
+  [1, 1, 1],
+  [2, 0, 1],
+  [3, 0.5, 0.5],
+  [4, 0.5, 1],
+  [5, 0.5, 0],
+  [6, 1, 0],
+  [7, 0, 0],
+];
+
+function gradientCells(g: FillGradient): { cells: string[]; section: string } {
+  const cells = [cell("FillGradientEnabled", 1)];
+  if (g.kind === "radial") {
+    const [ox, oy] = g.origin ?? [0.5, 0.5];
+    const best = RADIAL_ORIGINS.reduce((a, b) => (Math.hypot(b[1] - ox, b[2] - oy) < Math.hypot(a[1] - ox, a[2] - oy) ? b : a));
+    cells.push(cell("FillGradientDir", best[0]), cell("FillGradientAngle", 0));
+  } else {
+    cells.push(cell("FillGradientDir", 0), cell("FillGradientAngle", (g.angle * Math.PI) / 180));
+  }
+  cells.push(cell("RotateGradientWithShape", 1));
+  const rows = g.stops
+    .filter((stop) => /^#[0-9a-f]{6}$/i.test(stop.color))
+    .slice(0, 10)
+    .map(
+      (stop, i) =>
+        `<Row IX='${i}'>${colorCell("GradientStopColor", stop.color)}${cell("GradientStopColorTrans", 1 - (stop.opacity ?? 1))}` +
+        `${cell("GradientStopPosition", Math.max(0, Math.min(1, stop.offset)))}</Row>`,
+    )
+    .join("");
+  return { cells, section: `<Section N='FillGradient'>${rows}</Section>` };
 }
 
 function userRow(name: string, value: string): string {
@@ -135,14 +178,50 @@ class Writer {
       .join("");
   }
 
-  private textSections(style: { fontFamily: string; fontSize: number; textColor: string; bold: boolean; italic: boolean; underline: boolean; align: string }): string {
-    const bits = (style.bold ? 1 : 0) | (style.italic ? 2 : 0) | (style.underline ? 4 : 0);
+  private textSections(style: NodeStyle, node?: DiagramNode): { sections: string; text: string } {
     const align = style.align === "left" ? 0 : style.align === "right" ? 2 : 1;
-    return (
-      `<Section N='Character'><Row IX='0'>${cell("Font", style.fontFamily)}${colorCell("Color", style.textColor)}` +
-      `${cell("Style", bits)}${cell("Size", style.fontSize / PX_PER_INCH, " U='PT'")}</Row></Section>` +
-      `<Section N='Paragraph'><Row IX='0'>${cell("HorzAlign", align)}</Row></Section>`
-    );
+    const charRow = (ix: number, f: { fontFamily: string; fontSize: number; textColor: string; bold: boolean; italic: boolean; underline: boolean }) => {
+      const bits = (f.bold ? 1 : 0) | (f.italic ? 2 : 0) | (f.underline ? 4 : 0);
+      return (
+        `<Row IX='${ix}'>${cell("Font", f.fontFamily)}${colorCell("Color", f.textColor)}` +
+        `${cell("Style", bits)}${cell("Size", f.fontSize / PX_PER_INCH, " U='PT'")}</Row>`
+      );
+    };
+    const rows = [charRow(0, style)];
+    let text = node?.text ? esc(node.text) : "";
+    const runs = node ? activeRuns(node) : undefined;
+    if (runs) {
+      // One Character row per distinct format; `cp` markers switch between them.
+      const formatKey = (f: { fontFamily: string; fontSize: number; textColor: string; bold: boolean; italic: boolean; underline: boolean }) =>
+        JSON.stringify([f.fontFamily, f.fontSize, f.textColor, f.bold, f.italic, f.underline]);
+      const keys = new Map<string, number>([[formatKey(style), 0]]);
+      const parts: string[] = [];
+      for (const run of runs) {
+        const f = {
+          fontFamily: run.fontFamily ?? style.fontFamily,
+          fontSize: run.fontSize ?? style.fontSize,
+          textColor: run.color ?? style.textColor,
+          bold: run.bold ?? style.bold,
+          italic: run.italic ?? style.italic,
+          underline: run.underline ?? style.underline,
+        };
+        const key = formatKey(f);
+        let ix = keys.get(key);
+        if (ix === undefined) {
+          ix = rows.length;
+          keys.set(key, ix);
+          rows.push(charRow(ix, f));
+        }
+        parts.push(`<cp IX='${ix}'/>${esc(run.text)}`);
+      }
+      text = parts.join("");
+    }
+    return {
+      sections:
+        `<Section N='Character'>${rows.join("")}</Section>` +
+        `<Section N='Paragraph'><Row IX='0'>${cell("HorzAlign", align)}</Row></Section>`,
+      text,
+    };
   }
 
   private node(node: DiagramNode, id: number, pageHeight: number, rels: PageOutput["rels"]): string {
@@ -170,6 +249,9 @@ class Writer {
 
     cells.push(cell("FillPattern", hasFill ? 1 : 0));
     if (hasFill) cells.push(colorCell("FillForegnd", node.style.fill));
+    const gradient = hasFill && node.style.gradient ? gradientCells(node.style.gradient) : undefined;
+    if (gradient) cells.push(...gradient.cells);
+    if (!isPicture && (node.style.rounding ?? 0) > 0) cells.push(cell("Rounding", inch(node.style.rounding ?? 0)));
     cells.push(cell("LinePattern", hasLine ? LINE_PATTERN[node.style.dash] : 0));
     if (hasLine) cells.push(colorCell("LineColor", node.style.stroke));
     cells.push(cell("LineWeight", inch(node.style.strokeWidth)));
@@ -198,14 +280,17 @@ class Writer {
     }
 
     const type = isPicture ? "Foreign" : "Shape";
+    const text = this.textSections(node.style, node);
     return (
       `<Shape ID='${id}' NameU='${esc(node.name || "Shape")}.${id}' Type='${type}' LineStyle='3' FillStyle='3' TextStyle='3'>` +
       cells.join("") +
       `<Section N='User'>${user.join("")}</Section>` +
-      this.textSections(node.style) +
-      (isPicture ? "" : this.geometry(nodeOutline(node), node.w, node.h, !hasFill)) +
+      text.sections +
+      (gradient?.section ?? "") +
+      // Corners are written as the Rounding cell, so the outline itself stays straight.
+      (isPicture ? "" : this.geometry(nodeOutline(node, false), node.w, node.h, !hasFill)) +
       foreign +
-      (node.text ? `<Text>${esc(node.text)}</Text>` : "") +
+      (text.text ? `<Text>${text.text}</Text>` : "") +
       `</Shape>`
     );
   }

@@ -11,6 +11,9 @@ import { apply, multiply, placement, type Matrix } from "../matrix.js";
 import type { Page, Shape, VisioDocument } from "../model.js";
 import { getPart, getRelationships } from "../opc.js";
 import { resolveShape, type ResolvedShape } from "../resolve.js";
+import { gradientGeometry, gradientStops } from "../render.js";
+import { charFormat, type CharFormat } from "../richtext.js";
+import { pageThemeContext } from "../themeval.js";
 import { GEOMETRIES } from "./library.js";
 import {
   DEFAULT_EDGE,
@@ -25,7 +28,9 @@ import {
   type DiagramNode,
   type DiagramPage,
   type EdgeEnd,
+  type FillGradient,
   type NodeStyle,
+  type TextRunStyle,
 } from "./model.js";
 
 const IMAGE_TYPES: Record<string, string> = {
@@ -98,31 +103,118 @@ function idOf(ctx: PageContext, shape: Shape, prefix: string): string {
   return id;
 }
 
-function styleOf(ctx: PageContext, rs: ResolvedShape): NodeStyle {
+interface TextFormat {
+  /** The format most of the text has; it becomes the node style. */
+  main: CharFormat;
+  /** Runs that differ from it, when the text mixes formats. */
+  runs?: TextRunStyle[];
+}
+
+function sameFormat(a: CharFormat, b: CharFormat): boolean {
+  return (
+    a.size === b.size &&
+    a.bold === b.bold &&
+    a.italic === b.italic &&
+    a.underline === b.underline &&
+    a.color === b.color &&
+    a.font === b.font
+  );
+}
+
+/** Formatting of the shape's text: the main format, plus runs when it is mixed. */
+function textFormat(ctx: PageContext, rs: ResolvedShape, text: string): TextFormat {
+  const runs = rs.text() ?? [];
+  const formats = new Map<number, CharFormat>();
+  const formatOf = (cp: number) => {
+    let f = formats.get(cp);
+    if (!f) {
+      f = charFormat(ctx.doc, rs, cp, PX_PER_INCH);
+      formats.set(cp, f);
+    }
+    return f;
+  };
+  // The text as the node keeps it, cut into runs that keep their format.
+  const pieces: { text: string; format: CharFormat }[] = [];
+  let remaining = text.length;
+  for (const run of runs) {
+    if (remaining <= 0) break;
+    const t = run.text.replace(/\r\n|\r|\u2028/g, "\n").slice(0, remaining);
+    remaining -= t.length;
+    if (t === "") continue;
+    const format = formatOf(run.cp);
+    const last = pieces[pieces.length - 1];
+    if (last && sameFormat(last.format, format)) last.text += t;
+    else pieces.push({ text: t, format });
+  }
+  const first = pieces[0]?.format ?? formatOf(runs[0]?.cp ?? 0);
+  if (pieces.length <= 1) return { main: first };
+  // The main format is the one with the most visible characters.
+  const weight = new Map<CharFormat, number>();
+  for (const p of pieces) {
+    const key = [...weight.keys()].find((k) => sameFormat(k, p.format)) ?? p.format;
+    weight.set(key, (weight.get(key) ?? 0) + p.text.replace(/\s/g, "").length);
+  }
+  const main = [...weight].sort((a, b) => b[1] - a[1])[0]?.[0] ?? first;
+  const textRuns = pieces.map((p) => {
+    const r: TextRunStyle = { text: p.text };
+    const f = p.format;
+    if (f.bold !== main.bold) r.bold = f.bold;
+    if (f.italic !== main.italic) r.italic = f.italic;
+    if (f.underline !== main.underline) r.underline = f.underline;
+    if (f.color !== main.color) r.color = f.color;
+    if (f.size !== main.size) r.fontSize = round(f.size);
+    if (f.font !== main.font) r.fontFamily = f.font ?? DEFAULT_STYLE.fontFamily;
+    return r;
+  });
+  return { main, runs: textRuns };
+}
+
+function fillGradient(ctx: PageContext, rs: ResolvedShape): FillGradient | undefined {
+  if (rs.value("FillGradientEnabled") !== "1") return undefined;
+  const stops = gradientStops(ctx.doc, rs);
+  if (stops.length < 2) return undefined;
+  const dir = rs.number("FillGradientDir", 0);
+  const angle = rs.number("FillGradientAngle", 0);
+  const width = rs.number("Width", 1) || 1;
+  const height = rs.number("Height", 1) || 1;
+  const g = gradientGeometry(dir, angle, width, height);
+  const gradient: FillGradient = {
+    kind: g.kind,
+    angle: g.kind === "linear" ? round((angle * 180) / Math.PI) : 0,
+    stops: stops.map((s) => (s.opacity < 1 ? { offset: s.pos, color: s.color, opacity: s.opacity } : { offset: s.pos, color: s.color })),
+  };
+  // Local coordinates have y up; the editor's box has y down.
+  if (g.kind === "radial") gradient.origin = [round(g.cx / width), round(1 - g.cy / height)];
+  return gradient;
+}
+
+function styleOf(ctx: PageContext, rs: ResolvedShape, format: TextFormat): NodeStyle {
   const fillPattern = rs.value("FillPattern") ?? "1";
   const linePattern = rs.value("LinePattern") ?? "1";
   const firstRun = rs.text()?.[0];
-  const char = rs.row("Character", firstRun?.cp ?? 0);
   const para = rs.row("Paragraph", firstRun?.pp ?? 0);
-  const sizeIn = Number(char.get("Size")?.v);
-  const bits = Number(char.get("Style")?.v ?? "0") || 0;
-  const font = char.get("Font")?.v;
   const hAlign = para.get("HorzAlign")?.v ?? "1";
   const vAlign = rs.value("VerticalAlign") ?? "1";
-  return {
+  const f = format.main;
+  const style: NodeStyle = {
     fill: fillPattern === "0" ? "none" : (parseColor(ctx.doc, rs.value("FillForegnd")) ?? "#ffffff"),
     stroke: linePattern === "0" ? "none" : (parseColor(ctx.doc, rs.value("LineColor")) ?? "#000000"),
     strokeWidth: round(Math.max(0.5, rs.number("LineWeight", 0.75 / 72) * PX_PER_INCH)),
     dash: dashOf(linePattern),
-    fontFamily: font && !/^\d+$/.test(font) && font !== "Themed" ? font : DEFAULT_STYLE.fontFamily,
-    fontSize: round((Number.isFinite(sizeIn) && sizeIn > 0 ? sizeIn : 8 / 72) * PX_PER_INCH),
-    textColor: parseColor(ctx.doc, char.get("Color")?.v) ?? "#000000",
-    bold: (bits & 1) !== 0,
-    italic: (bits & 2) !== 0,
-    underline: (bits & 4) !== 0,
+    fontFamily: f.font ?? DEFAULT_STYLE.fontFamily,
+    fontSize: round(f.size),
+    textColor: f.color,
+    bold: f.bold,
+    italic: f.italic,
+    underline: f.underline,
     align: hAlign === "0" || hAlign === "3" ? "left" : hAlign === "2" ? "right" : "center",
     verticalAlign: vAlign === "0" ? "top" : vAlign === "2" ? "bottom" : "middle",
   };
+  const gradient = style.fill !== "none" ? fillGradient(ctx, rs) : undefined;
+  if (gradient) style.gradient = gradient;
+  const rounding = rs.number("Rounding", 0);
+  if (rounding > 0) style.rounding = round(rounding * PX_PER_INCH);
+  return style;
 }
 
 /** Is the outline exactly the shape's own rectangle? */
@@ -188,6 +280,7 @@ function visit(ctx: PageContext, rs: ResolvedShape, parent: Matrix): void {
   if (Math.abs(angle) < 0.01) angle = 0;
 
   const text = textOf(rs);
+  const format = textFormat(ctx, rs, text);
   const base = {
     id: idOf(ctx, shape, "n"),
     x: round(cx - w / 2),
@@ -196,7 +289,8 @@ function visit(ctx: PageContext, rs: ResolvedShape, parent: Matrix): void {
     h: round(h),
     angle: round(angle),
     text,
-    style: styleOf(ctx, rs),
+    style: styleOf(ctx, rs, format),
+    ...(format.runs ? { runs: format.runs } : {}),
   };
   const savedName = userValue(shape, "OpenVisioName");
   const name = savedName ?? (shape.name ?? rs.master?.name ?? "Shape").replace(/\.\d+$/, "");
@@ -325,7 +419,8 @@ function importPage(doc: VisioDocument, page: Page): DiagramPage {
     usedIds: new Set(),
     imageTargets: new Map(getRelationships(doc.pkg, page.partName).map((r) => [r.id, r.target])),
   };
-  for (const shape of page.shapes) visit(ctx, resolveShape(doc, shape), pageMatrix);
+  const theme = pageThemeContext(doc, page);
+  for (const shape of page.shapes) visit(ctx, resolveShape(doc, shape, undefined, theme), pageMatrix);
   const edges = ctx.connectors.map(({ rs, parent }) => importConnector(ctx, page, rs, parent));
   const result: DiagramPage = { id: newId("p"), name: page.name, width: round(width), height: round(height), nodes: ctx.nodes, edges };
   const comments = importComments(userValue(page.sheet, "OpenVisioComments"), new Set(ctx.nodes.map((n) => n.id)));

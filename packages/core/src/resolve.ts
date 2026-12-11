@@ -6,6 +6,7 @@
  *   shape -> master shape -> style sheet -> parent style sheet -> ...
  */
 import type { Cell, Master, Row, Section, Shape, Sheet, TextRun, VisioDocument } from "./model.js";
+import { ThemeEvaluator, type ThemeContext } from "./themeval.js";
 
 type StyleKind = "line" | "fill" | "text";
 
@@ -52,6 +53,10 @@ export interface ResolvedShape {
   geometry(): Section[];
   /** A Character / Paragraph row, falling back to style sheets. */
   row(sectionName: string, ix: number): Map<string, Cell>;
+  /** Indices of the rows of a section such as FillGradient, after merging every level. */
+  rowIndices(sectionName: string): number[];
+  /** The theme in effect, when the page has one. */
+  theme?: ThemeEvaluator;
   text(): TextRun[] | undefined;
   children(): ResolvedShape[];
 }
@@ -108,7 +113,12 @@ function styleChain(doc: VisioDocument, startId: string | undefined, kind: Style
   return chain;
 }
 
-export function resolveShape(doc: VisioDocument, shape: Shape, inheritedMaster?: Master): ResolvedShape {
+export function resolveShape(
+  doc: VisioDocument,
+  shape: Shape,
+  inheritedMaster?: Master,
+  themeContext?: ThemeContext,
+): ResolvedShape {
   const master = shape.masterId !== undefined ? doc.masters.get(shape.masterId) : inheritedMaster;
   let masterShape: Shape | undefined;
   if (master) {
@@ -138,7 +148,23 @@ export function resolveShape(doc: VisioDocument, shape: Shape, inheritedMaster?:
     return undefined;
   };
 
-  const value = (name: string) => cell(name)?.v;
+  const raw = (name: string) => cell(name)?.v;
+  const theme = themeContext
+    ? new ThemeEvaluator(themeContext, raw, raw("BeginX") !== undefined && raw("EndX") !== undefined)
+    : undefined;
+  // Cells stored as "Themed" take their value from the theme, when the page has one.
+  const value = (name: string) => {
+    const v = raw(name);
+    return v === "Themed" && theme ? (theme.value(name) ?? v) : v;
+  };
+
+  const levelsFor = (sectionName: string): Sheet[] => {
+    // Lowest priority first, so that later levels override earlier ones.
+    const levels: Sheet[] = [...chainFor(SECTION_STYLE[sectionName] ?? "text")].reverse();
+    if (masterShape) levels.push(masterShape);
+    levels.push(shape);
+    return levels;
+  };
 
   const resolved: ResolvedShape = {
     shape,
@@ -154,19 +180,36 @@ export function resolveShape(doc: VisioDocument, shape: Shape, inheritedMaster?:
       return mergeSections(masterShape?.sections ?? [], shape.sections, "Geometry");
     },
     row(sectionName, ix) {
-      // Lowest priority first, so that later levels override earlier ones.
-      const levels: Sheet[] = [...chainFor(SECTION_STYLE[sectionName] ?? "text")].reverse();
-      if (masterShape) levels.push(masterShape);
-      levels.push(shape);
       const cells = new Map<string, Cell>();
-      for (const level of levels) {
+      for (const level of levelsFor(sectionName)) {
         const section = level.sections.find((s) => s.n === sectionName && !s.del);
         if (!section) continue;
-        // Style sheets only carry row 0; it is the default for every row.
-        const row = section.rows.find((r) => (r.ix ?? 0) === ix) ?? section.rows.find((r) => (r.ix ?? 0) === 0);
+        // Style sheets only carry row 0 of text sections; it is the default for every row.
+        const row =
+          section.rows.find((r) => (r.ix ?? 0) === ix) ??
+          (sectionName === "Character" || sectionName === "Paragraph" ? section.rows.find((r) => (r.ix ?? 0) === 0) : undefined);
         if (row && !row.del) for (const [k, c] of row.cells) cells.set(k, c);
       }
+      if (theme && (sectionName === "Character" || sectionName === "FillGradient")) {
+        for (const [k, c] of cells) {
+          if (c.v !== "Themed") continue;
+          const v = theme.value(k, ix);
+          if (v !== undefined) cells.set(k, { ...c, v });
+        }
+      }
       return cells;
+    },
+    rowIndices(sectionName) {
+      // The most specific level that has the section decides which rows there are.
+      const present = new Map<number, boolean>();
+      const levels = levelsFor(sectionName);
+      for (let i = levels.length - 1; i >= 0; i--) {
+        const section = levels[i]?.sections.find((s) => s.n === sectionName && !s.del);
+        if (!section) continue;
+        section.rows.forEach((r, j) => present.set(r.ix ?? j, !r.del));
+        break;
+      }
+      return [...present].filter(([, alive]) => alive).map(([ix]) => ix).sort((a, b) => a - b);
     },
     text() {
       return shape.text ?? masterShape?.text;
@@ -174,13 +217,14 @@ export function resolveShape(doc: VisioDocument, shape: Shape, inheritedMaster?:
     children() {
       // Sub-shapes live in the instance once it is a group; an instance that
       // stores none of its own shows the master's sub-shapes unchanged.
-      if (shape.shapes.length > 0) return shape.shapes.map((s) => resolveShape(doc, s, master));
+      if (shape.shapes.length > 0) return shape.shapes.map((s) => resolveShape(doc, s, master, themeContext));
       if (masterShape && masterShape.shapes.length > 0) {
-        return masterShape.shapes.map((s) => resolveShape(doc, s, master));
+        return masterShape.shapes.map((s) => resolveShape(doc, s, master, themeContext));
       }
       return [];
     },
   };
+  if (theme) resolved.theme = theme;
   if (masterShape) resolved.masterShape = masterShape;
   if (master) resolved.master = master;
   return resolved;
