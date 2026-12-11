@@ -18,3 +18,9 @@ export type {
   TextRun,
   VisioDocument,
 } from "./model.js";
+export { measureText, wrapText } from "./text.js";
+export * from "./editor/model.js";
+export { GEOMETRIES, flatten, nodeOutline, pathData } from "./editor/library.js";
+export * from "./editor/routing.js";
+export { writeVsdx, type WriteOptions } from "./editor/write.js";
+export { importVsdx } from "./editor/import.js";

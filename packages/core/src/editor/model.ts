@@ -1,0 +1,184 @@
+/**
+ * The editor's own diagram model.
+ *
+ * It is deliberately simpler than a Visio ShapeSheet: nodes are boxes with a
+ * geometry type, edges are connectors between nodes. Units are pixels at
+ * 96 per inch with the y axis pointing down, as on screen. `write.ts` turns
+ * the model into a .vsdx package and `import.ts` builds it from one.
+ *
+ * Every value is plain JSON, and updates never mutate: each change produces
+ * new objects, so undo is a list of earlier diagrams.
+ */
+import type { SubPath } from "../geometry.js";
+
+export type Dash = "solid" | "dashed" | "dotted";
+export type Align = "left" | "center" | "right";
+
+export interface NodeStyle {
+  /** CSS colour, or "none". */
+  fill: string;
+  stroke: string;
+  /** Line width in pixels. */
+  strokeWidth: number;
+  dash: Dash;
+  fontFamily: string;
+  /** Font size in pixels. */
+  fontSize: number;
+  textColor: string;
+  bold: boolean;
+  italic: boolean;
+  underline: boolean;
+  align: Align;
+}
+
+export interface NodeImage {
+  /** `data:` URL of a PNG, JPEG, GIF or SVG image. */
+  dataUrl: string;
+}
+
+export interface DiagramNode {
+  id: string;
+  /** Geometry id from the shape library, or "image" / "custom". */
+  type: string;
+  /** Display name of the kind of shape, e.g. "Process" or "Router". */
+  name: string;
+  /** Top-left corner of the unrotated box. */
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  /** Rotation in degrees, clockwise on screen, around the box centre. */
+  angle: number;
+  text: string;
+  style: NodeStyle;
+  image?: NodeImage;
+  /** For "custom": outline with coordinates as fractions of the box (0 to 1). */
+  path?: SubPath[];
+}
+
+export type EdgeEnd = { node: string } | { x: number; y: number };
+export type Routing = "orthogonal" | "straight";
+
+export interface DiagramEdge {
+  id: string;
+  from: EdgeEnd;
+  to: EdgeEnd;
+  routing: Routing;
+  text: string;
+  stroke: string;
+  strokeWidth: number;
+  dash: Dash;
+  startArrow: boolean;
+  endArrow: boolean;
+}
+
+export interface DiagramPage {
+  id: string;
+  name: string;
+  width: number;
+  height: number;
+  /** Drawing order: later entries are in front. */
+  nodes: DiagramNode[];
+  edges: DiagramEdge[];
+}
+
+export interface Diagram {
+  pages: DiagramPage[];
+}
+
+export const PX_PER_INCH = 96;
+
+export const DEFAULT_STYLE: NodeStyle = {
+  fill: "#ffffff",
+  stroke: "#232a31",
+  strokeWidth: 2,
+  dash: "solid",
+  fontFamily: "Calibri",
+  fontSize: 14,
+  textColor: "#232a31",
+  bold: false,
+  italic: false,
+  underline: false,
+  align: "center",
+};
+
+export const DEFAULT_EDGE = {
+  routing: "orthogonal" as Routing,
+  text: "",
+  stroke: "#6b7580",
+  strokeWidth: 2,
+  dash: "solid" as Dash,
+  startArrow: false,
+  endArrow: true,
+};
+
+let counter = 0;
+
+/** A new id, unique within this session and unlikely to clash with imported ids. */
+export function newId(prefix = "n"): string {
+  counter += 1;
+  return `${prefix}${Date.now().toString(36)}${counter.toString(36)}`;
+}
+
+/** A4 portrait at 96 dpi. */
+export const PAGE_SIZES = {
+  "A4 portrait": { width: 794, height: 1123 },
+  "A4 landscape": { width: 1123, height: 794 },
+  "A3 landscape": { width: 1587, height: 1123 },
+  "Letter portrait": { width: 816, height: 1056 },
+  "Letter landscape": { width: 1056, height: 816 },
+} as const;
+
+export function createPage(name: string, size: { width: number; height: number } = PAGE_SIZES["A4 landscape"]): DiagramPage {
+  return { id: newId("p"), name, width: size.width, height: size.height, nodes: [], edges: [] };
+}
+
+export function createDiagram(): Diagram {
+  return { pages: [createPage("Page-1")] };
+}
+
+export function isNodeEnd(end: EdgeEnd): end is { node: string } {
+  return "node" in end;
+}
+
+/** Remove nodes and edges by id; edges glued to a removed node go with it. */
+export function removeItems(page: DiagramPage, ids: ReadonlySet<string>): DiagramPage {
+  const nodes = page.nodes.filter((n) => !ids.has(n.id));
+  const edges = page.edges.filter(
+    (e) =>
+      !ids.has(e.id) &&
+      !(isNodeEnd(e.from) && ids.has(e.from.node)) &&
+      !(isNodeEnd(e.to) && ids.has(e.to.node)),
+  );
+  return { ...page, nodes, edges };
+}
+
+/** Copy nodes, and the edges that run between them, with fresh ids and an offset. */
+export function duplicateItems(
+  page: DiagramPage,
+  ids: ReadonlySet<string>,
+  offset = 24,
+): { nodes: DiagramNode[]; edges: DiagramEdge[] } {
+  const map = new Map<string, string>();
+  const nodes = page.nodes
+    .filter((n) => ids.has(n.id))
+    .map((n) => {
+      const id = newId();
+      map.set(n.id, id);
+      return { ...n, id, x: n.x + offset, y: n.y + offset };
+    });
+  const mapEnd = (end: EdgeEnd): EdgeEnd | undefined => {
+    if (!isNodeEnd(end)) return { x: end.x + offset, y: end.y + offset };
+    const id = map.get(end.node);
+    return id ? { node: id } : undefined;
+  };
+  const edges: DiagramEdge[] = [];
+  for (const e of page.edges) {
+    const bothInside = [e.from, e.to].every((end) => !isNodeEnd(end) || map.has(end.node));
+    if (!ids.has(e.id) && !(bothInside && isNodeEnd(e.from) && isNodeEnd(e.to))) continue;
+    const from = mapEnd(e.from);
+    const to = mapEnd(e.to);
+    if (from && to) edges.push({ ...e, id: newId("e"), from, to });
+  }
+  return { nodes, edges };
+}

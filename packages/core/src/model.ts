@@ -90,6 +90,14 @@ export interface Layer {
   visible: boolean;
 }
 
+/** A glue record: a connector end attached to another shape. */
+export interface Connect {
+  fromSheet: string;
+  /** `BeginX` or `EndX`. */
+  fromCell: string;
+  toSheet: string;
+}
+
 export interface Page {
   id: string;
   name: string;
@@ -103,6 +111,7 @@ export interface Page {
   height: number;
   layers: Layer[];
   shapes: Shape[];
+  connects: Connect[];
 }
 
 export interface VisioDocument {
