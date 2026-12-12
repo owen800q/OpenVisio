@@ -198,10 +198,15 @@ export const DEFAULT_EDGE = {
 
 let counter = 0;
 
-/** A new id, unique within this session and unlikely to clash with imported ids. */
+/**
+ * A new id, unique within this session and unlikely to clash with imported
+ * ids, or with ids made at the same moment in someone else's browser while
+ * both edit a shared drawing.
+ */
 export function newId(prefix = "n"): string {
   counter += 1;
-  return `${prefix}${Date.now().toString(36)}${counter.toString(36)}`;
+  const random = Math.floor(Math.random() * 36 ** 4).toString(36).padStart(4, "0");
+  return `${prefix}${Date.now().toString(36)}${counter.toString(36)}${random}`;
 }
 
 /** A4 portrait at 96 dpi. */

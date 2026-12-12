@@ -31,6 +31,9 @@ import { IMAGE_TYPES, MAX_IMAGE_BYTES, buildVsdx, download, imageSize, readAsDat
 import { BUILT_IN, createNode, type ShapeDef } from "./shapes.js";
 import { loadCustomShapes, loadWork, saveCustomShapes, saveWork, type CustomShape } from "./storage.js";
 import { useEditor } from "./store.js";
+import { Avatar, JoinDialog, ShareDialog, ShareIcon } from "./ShareDialog.js";
+import { loadIdentity } from "./sync/identity.js";
+import { sharedIdFromUrl, useShared } from "./sync/useShared.js";
 
 const NEW_NAME = "Drawing1.vsdx";
 
@@ -70,6 +73,36 @@ export function App() {
   const stageRef = useRef<HTMLDivElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const clipboard = useRef<{ nodes: DiagramNode[]; edges: DiagramEdge[]; pastes: number } | null>(null);
+
+  // ----- shared drawings -----
+  const [initialShareId] = useState(sharedIdFromUrl);
+  /** False while a shared-drawing link is being opened, so the local drawing is not overwritten. */
+  const [localMode, setLocalMode] = useState(initialShareId === null);
+  const [shareOpen, setShareOpen] = useState(false);
+  const restoreLocalRef = useRef<() => void>(() => {});
+  const shared = useShared(editor, {
+    initialId: initialShareId,
+    fileName,
+    setFileName,
+    onNotice: setNotice,
+    onLinkFailed: () => restoreLocalRef.current(),
+  });
+  const pageNames = useMemo(() => new Map(editor.diagram.pages.map((p, i) => [p.id, p.name || `Page ${i + 1}`])), [editor.diagram.pages]);
+
+  // Someone who has joined before is not asked for their name again.
+  useEffect(() => {
+    const identity = loadIdentity();
+    if (shared.pendingJoin && identity) shared.join(identity);
+  }, [shared.pendingJoin, shared]);
+
+  /** Close the shared drawing before opening another one. False when the person changes their mind. */
+  const leaveShared = useCallback((): boolean => {
+    if (!shared.id) return true;
+    if (!window.confirm("Leave the shared drawing? It stays on the server, and the link brings you back.")) return false;
+    shared.leave();
+    setLocalMode(true);
+    return true;
+  }, [shared]);
 
   // ----- AI agent and comments -----
   const [rightTab, setRightTab] = useState<"shape" | "comments" | "ai">("shape");
@@ -238,6 +271,7 @@ export function App() {
       try {
         const doc = openVsdx(bytes);
         if (doc.pages.length === 0) throw new VsdxError("The document has no pages.");
+        if (!leaveShared()) return;
         setEditing(null);
         if (isOwnFile(doc)) {
           editor.reset(importVsdx(doc));
@@ -252,7 +286,7 @@ export function App() {
         setNotice(e instanceof VsdxError ? e.message : `File ${name} could not be read.`);
       }
     },
-    [editor],
+    [editor, leaveShared],
   );
 
   const openFile = useCallback(
@@ -269,12 +303,14 @@ export function App() {
   const hasContent = editor.diagram.pages.some((p) => p.nodes.length > 0 || p.edges.length > 0);
 
   const newDrawing = useCallback(() => {
-    if (!viewer && hasContent && !window.confirm("Start a new drawing? The current drawing will be closed. Save it first if you want to keep it.")) return;
+    if (shared.id) {
+      if (!leaveShared()) return;
+    } else if (!viewer && hasContent && !window.confirm("Start a new drawing? The current drawing will be closed. Save it first if you want to keep it.")) return;
     setViewer(null);
     setEditing(null);
     editor.reset(createDiagram());
     setFileName(NEW_NAME);
-  }, [editor, hasContent, viewer]);
+  }, [editor, hasContent, viewer, shared.id, leaveShared]);
 
   const save = useCallback(async () => {
     if (viewer) return;
@@ -322,7 +358,18 @@ export function App() {
     setViewer(null);
   }, [editor, viewer]);
 
-  // Start-up: `?file=x.vsdx` opens a file from this server; otherwise the last drawing comes back.
+  restoreLocalRef.current = () => {
+    void loadWork().then((work) => {
+      if (work?.diagram?.pages?.length) {
+        editor.reset(work.diagram);
+        setFileName(work.name || NEW_NAME);
+      }
+      setLocalMode(true);
+      setRestored(true);
+    });
+  };
+
+  // Start-up: `?file=x.vsdx` opens a file from this server, `?d=id` a shared drawing; otherwise the last drawing comes back.
   const openBytesRef = useRef(openBytes);
   openBytesRef.current = openBytes;
   useEffect(() => {
@@ -352,15 +399,11 @@ export function App() {
             if (!cancelled) setRestored(true);
           });
       }
+    } else if (initialShareId) {
+      // The shared drawing arrives over the connection; see useShared.
+      setRestored(true);
     } else {
-      void loadWork().then((work) => {
-        if (cancelled) return;
-        if (work?.diagram?.pages?.length) {
-          editor.reset(work.diagram);
-          setFileName(work.name || NEW_NAME);
-        }
-        setRestored(true);
-      });
+      restoreLocalRef.current();
     }
     return () => {
       cancelled = true;
@@ -370,7 +413,7 @@ export function App() {
 
   // Keep the drawing in this browser so a reload does not lose it.
   useEffect(() => {
-    if (!restored) return;
+    if (!restored || !localMode || shared.id) return;
     setSaved("saving");
     const timer = setTimeout(() => {
       saveWork({ name: fileName, diagram: editor.diagram }).then(
@@ -379,7 +422,7 @@ export function App() {
       );
     }, 600);
     return () => clearTimeout(timer);
-  }, [editor.diagram, fileName, restored]);
+  }, [editor.diagram, fileName, restored, localMode, shared.id]);
 
   // ----- shapes -----
   const findShape = useCallback(
@@ -742,9 +785,31 @@ export function App() {
             <input value={fileName} onChange={(e) => setFileName(e.target.value)} aria-label="File name" spellCheck={false} />
           )}
           <span className="saved">
-            {viewer ? "Read-only" : saved === "saved" ? "● Kept in this browser" : saved === "failed" ? "Not kept in this browser" : saved === "saving" ? "Saving…" : ""}
+            {shared.id && !viewer ? (
+              <span className={`live-badge${shared.status === "live" ? "" : " amber"}`}>
+                <i />
+                {shared.status === "live" ? "Shared · Live" : shared.status === "connecting" ? "Connecting…" : "Reconnecting…"}
+              </span>
+            ) : viewer ? "Read-only" : saved === "saved" ? "● Kept in this browser" : saved === "failed" ? "Not kept in this browser" : saved === "saving" ? "Saving…" : ""}
           </span>
         </div>
+        {shared.id && shared.me && (
+          <div className="avatars">
+            <span title={`${shared.me.name} (you)`}>
+              <Avatar name={shared.me.name} color={shared.me.color} />
+            </span>
+            {shared.peers.map((p) => (
+              <span key={p.id} title={`${p.name} · on ${pageNames.get(p.page) ?? "another page"}`}>
+                <Avatar name={p.name} color={p.color} />
+              </span>
+            ))}
+          </div>
+        )}
+        {shared.enabled && !viewer && (
+          <button type="button" className="btn share-btn" onClick={() => setShareOpen(true)} title="Edit this drawing together with colleagues">
+            <ShareIcon /> Share
+          </button>
+        )}
         <div className="quick">
           <button type="button" className="btn" onClick={newDrawing}>New</button>
           <button type="button" className="btn" onClick={() => fileRef.current?.click()}>Open</button>
@@ -949,7 +1014,18 @@ export function App() {
               ))
             : editor.diagram.pages.map((p, i) => (
                 <span key={p.id} className={`page-tab${i === editor.pageIndex ? " on" : ""}`}>
-                  <button type="button" onClick={() => editor.setPageIndex(i)}>{p.name || `Page ${i + 1}`}</button>
+                  <button type="button" onClick={() => editor.setPageIndex(i)}>
+                    {p.name || `Page ${i + 1}`}
+                    {shared.peers.some((peer) => peer.page === p.id) && (
+                      <span className="dots">
+                        {shared.peers
+                          .filter((peer) => peer.page === p.id)
+                          .map((peer) => (
+                            <i key={peer.id} style={{ background: peer.color }} title={peer.name} />
+                          ))}
+                      </span>
+                    )}
+                  </button>
                   {i === editor.pageIndex && editor.diagram.pages.length > 1 && (
                     <button type="button" className="page-remove" aria-label={`Delete ${p.name}`} title="Delete this page" onClick={() => removePage(i)}>
                       ×
@@ -962,6 +1038,15 @@ export function App() {
           )}
         </div>
         <div className="status">
+          {shared.id && !viewer && (
+            <span className={shared.status === "live" ? "live-text" : "amber-text"}>
+              {shared.status === "live"
+                ? `● Live · ${shared.peers.length + 1} ${shared.peers.length === 0 ? "person" : "people"}`
+                : shared.status === "connecting"
+                  ? "● Connecting…"
+                  : `● Reconnecting…${shared.waiting > 0 ? ` ${shared.waiting} ${shared.waiting === 1 ? "change" : "changes"} waiting to be sent` : ""}`}
+            </span>
+          )}
           {!viewer && <span>{selectionText}</span>}
           {!viewer && pointer && (
             <span>
@@ -982,6 +1067,13 @@ export function App() {
         </div>
       )}
       {dragOver && <div className="drop-hint">Drop a .vsdx file to open it</div>}
+      {shareOpen && <ShareDialog shared={shared} fileName={fileName} pageNames={pageNames} onClose={() => setShareOpen(false)} />}
+      {shared.pendingJoin && !loadIdentity() && <JoinDialog info={shared.pendingJoin} onJoin={shared.join} onCancel={shared.cancelJoin} />}
+      {shared.loading && (
+        <div className="dim">
+          <div className="dialog share-loading">Opening the shared drawing…</div>
+        </div>
+      )}
       {settingsOpen && <AiSettingsDialog settings={aiSettings} server={serverAi} onSave={updateAiSettings} onClose={() => setSettingsOpen(false)} />}
       {aboutOpen && (
         <div className="dim" onMouseDown={() => setAboutOpen(false)}>
@@ -990,7 +1082,7 @@ export function App() {
               <img src="./favicon.svg" width={28} height={28} alt="" /> OpenVisio {__APP_VERSION__}
             </h3>
             <p>Draw diagrams in the browser and save them as Microsoft Visio .vsdx files.</p>
-            <p>Your drawing and your own shapes are kept in this browser only. Nothing is uploaded, except what you send to the AI endpoint you set up yourself.</p>
+            <p>Your drawing and your own shapes are kept in this browser only. Nothing is uploaded, except a drawing you share and what you send to the AI endpoint you set up yourself.</p>
             <p className="muted">Open source under the MIT License. Not affiliated with Microsoft.</p>
             <div className="dfoot">
               <button type="button" className="btn primary" onClick={() => setAboutOpen(false)}>Close</button>
