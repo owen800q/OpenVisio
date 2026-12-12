@@ -76,8 +76,8 @@ export async function buildVsdx(diagram: Diagram, title: string): Promise<Uint8A
   });
 }
 
-export function download(bytes: Uint8Array, name: string): void {
-  const blob = new Blob([bytes as BlobPart], { type: "application/vnd.ms-visio.drawing" });
+export function download(bytes: Uint8Array, name: string, type = "application/vnd.ms-visio.drawing"): void {
+  const blob = new Blob([bytes as BlobPart], { type });
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
   link.href = url;
