@@ -32,6 +32,7 @@ import { BUILT_IN, createNode, type ShapeDef } from "./shapes.js";
 import { loadCustomShapes, loadWork, saveCustomShapes, saveWork, type CustomShape } from "./storage.js";
 import { useEditor } from "./store.js";
 import { Avatar, JoinDialog, ShareDialog, ShareIcon } from "./ShareDialog.js";
+import { PresenceLayer } from "./Presence.js";
 import { loadIdentity } from "./sync/identity.js";
 import { sharedIdFromUrl, useShared } from "./sync/useShared.js";
 
@@ -94,6 +95,12 @@ export function App() {
     const identity = loadIdentity();
     if (shared.pendingJoin && identity) shared.join(identity);
   }, [shared.pendingJoin, shared]);
+
+  // ----- seeing each other -----
+  const [typing, setTyping] = useState<string | null>(null);
+  const [pointerDown, setPointerDown] = useState(false);
+  const [following, setFollowing] = useState<number | null>(null);
+  const followed = following === null ? undefined : shared.peers.find((p) => p.id === following);
 
   /** Close the shared drawing before opening another one. False when the person changes their mind. */
   const leaveShared = useCallback((): boolean => {
@@ -264,6 +271,40 @@ export function App() {
     fit();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pageId, viewedPage, restored]);
+
+  // Tell the others where this person's pointer, selection and view are.
+  const sharedId = shared.id;
+  const sendPresence = shared.setPresence;
+  useEffect(() => {
+    if (!sharedId) return;
+    const stage = stageRef.current;
+    const w = stage?.clientWidth ?? 0;
+    const h = stage?.clientHeight ?? 0;
+    sendPresence({
+      cursor: pointer,
+      selection,
+      editing,
+      typing: editing ? (typing ?? "").slice(0, 300) : null,
+      down: pointerDown,
+      view: { cx: Math.round((w / 2 - view.x) / view.zoom), cy: Math.round((h / 2 - view.y) / view.zoom), zoom: view.zoom },
+    });
+  }, [sendPresence, sharedId, pointer, selection, editing, typing, pointerDown, view, page.id]);
+
+  // Following someone: show their page, centred where they look, at their zoom.
+  useEffect(() => {
+    if (following === null) return;
+    if (!followed) {
+      setFollowing(null);
+      return;
+    }
+    const index = editor.diagram.pages.findIndex((p) => p.id === followed.page);
+    if (index >= 0 && index !== editor.pageIndex) editor.setPageIndex(index);
+    const v = followed.state?.view;
+    const stage = stageRef.current;
+    if (v && stage) {
+      setViewState({ zoom: v.zoom, x: stage.clientWidth / 2 - v.cx * v.zoom, y: stage.clientHeight / 2 - v.cy * v.zoom });
+    }
+  }, [following, followed, editor]);
 
   // ----- files -----
   const openBytes = useCallback(
@@ -799,9 +840,15 @@ export function App() {
               <Avatar name={shared.me.name} color={shared.me.color} />
             </span>
             {shared.peers.map((p) => (
-              <span key={p.id} title={`${p.name} · on ${pageNames.get(p.page) ?? "another page"}`}>
+              <button
+                type="button"
+                key={p.id}
+                className={following === p.id ? "following" : undefined}
+                title={`${p.name} · on ${pageNames.get(p.page) ?? "another page"}\n${following === p.id ? "Click to stop following" : `Click to follow ${p.name}'s view`}`}
+                onClick={() => setFollowing(following === p.id ? null : p.id)}
+              >
                 <Avatar name={p.name} color={p.color} />
-              </span>
+              </button>
             ))}
           </div>
         )}
@@ -915,7 +962,16 @@ export function App() {
               </div>
             }
           />
-          <div className="stage" ref={stageRef}>
+          <div
+            className="stage"
+            ref={stageRef}
+            onPointerDownCapture={() => {
+              setPointerDown(true);
+              setFollowing(null);
+            }}
+            onPointerUpCapture={() => setPointerDown(false)}
+            onWheelCapture={() => setFollowing(null)}
+          >
             <Canvas
               editor={editor}
               tool={tool}
@@ -928,6 +984,7 @@ export function App() {
               setEditing={setEditing}
               onDropShape={addShape}
               onPointerAt={setPointer}
+              onTyping={setTyping}
               onCommentAt={(point, node) => {
                 const draft: CommentDraft = { point };
                 if (node) draft.target = node;
@@ -947,6 +1004,13 @@ export function App() {
               onAdd={addComment}
               onCancel={() => setCommentDraft(null)}
             />
+            {shared.id && <PresenceLayer page={page} view={view} peers={shared.peers} />}
+            {followed && (
+              <div className="follow-banner" style={{ background: followed.color }}>
+                Following {followed.name}
+                <button type="button" onClick={() => setFollowing(null)}>Stop</button>
+              </div>
+            )}
             {!hasContent && restored && (
               <div className="welcome">
                 <b>Start your diagram</b>
@@ -1014,7 +1078,13 @@ export function App() {
               ))
             : editor.diagram.pages.map((p, i) => (
                 <span key={p.id} className={`page-tab${i === editor.pageIndex ? " on" : ""}`}>
-                  <button type="button" onClick={() => editor.setPageIndex(i)}>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setFollowing(null);
+                      editor.setPageIndex(i);
+                    }}
+                  >
                     {p.name || `Page ${i + 1}`}
                     {shared.peers.some((peer) => peer.page === p.id) && (
                       <span className="dots">

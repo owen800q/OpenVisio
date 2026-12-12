@@ -6,12 +6,30 @@ import * as Y from "yjs";
 
 export type ShareStatus = "connecting" | "live" | "reconnecting";
 
+/** What someone is doing right now, sent to the others as they do it. */
+export interface PeerState {
+  /** Pointer position in page coordinates, or null when it is off the page. */
+  cursor?: [number, number] | null;
+  /** Selected shapes and connectors on their page. */
+  selection?: string[];
+  /** Shape whose text they are typing in, and what they have typed so far. */
+  editing?: string | null;
+  typing?: string | null;
+  /** A mouse button is held: they are moving or resizing what they selected. */
+  down?: boolean;
+  /** Middle of their view in page coordinates, and their zoom, for following them. */
+  view?: { cx: number; cy: number; zoom: number };
+}
+
 export interface Peer {
   id: number;
   name: string;
   color: string;
   /** Id of the page they are looking at. */
   page: string;
+  state?: PeerState | null;
+  /** When their state last changed here, in milliseconds. */
+  seen?: number;
 }
 
 export interface ShareInfo {
@@ -92,6 +110,9 @@ export class SharedSession {
   private closed = false;
   private me = 0;
   private page = "";
+  private state: PeerState = {};
+  private presenceTimer: ReturnType<typeof setTimeout> | null = null;
+  private presenceSent = 0;
 
   constructor(
     readonly id: string,
@@ -116,15 +137,28 @@ export class SharedSession {
     this.connect();
   }
 
-  setPage(page: string): void {
-    if (page === this.page) return;
+  /** Tell the others what this person is doing; sent at most 20 times a second. */
+  setPresence(page: string, state: PeerState): void {
     this.page = page;
-    if (this.open) this.send(JSON.stringify({ t: "presence", page }));
+    this.state = state;
+    if (this.presenceTimer) return;
+    const wait = Math.max(0, 50 - (Date.now() - this.presenceSent));
+    this.presenceTimer = setTimeout(() => {
+      this.presenceTimer = null;
+      this.sendPresence();
+    }, wait);
+  }
+
+  private sendPresence(): void {
+    if (!this.open) return;
+    this.presenceSent = Date.now();
+    this.send(JSON.stringify({ t: "presence", page: this.page, state: this.state }));
   }
 
   destroy(): void {
     this.closed = true;
     if (this.timer) clearTimeout(this.timer);
+    if (this.presenceTimer) clearTimeout(this.presenceTimer);
     this.socket?.close();
     this.undo.destroy();
     this.doc.destroy();
@@ -181,7 +215,7 @@ export class SharedSession {
     switch (m.t) {
       case "welcome":
         this.me = Number(m.you);
-        this.peers = (m.peers as Peer[]) ?? [];
+        this.peers = ((m.peers as Peer[]) ?? []).map((p) => ({ ...p, seen: Date.now() }));
         this.events.onPeers(this.peers);
         break;
       case "synced": {
@@ -199,7 +233,7 @@ export class SharedSession {
           frame.set(state, 5);
           this.send(frame);
         }
-        if (this.page) this.send(JSON.stringify({ t: "presence", page: this.page }));
+        if (this.page) this.sendPresence();
         this.setStatus("live");
         if (first) this.events.onSynced();
         else this.events.onChange();
@@ -207,12 +241,14 @@ export class SharedSession {
       }
       case "join": {
         const peer = m.peer as Peer;
-        if (peer.id !== this.me) this.peers = [...this.peers.filter((p) => p.id !== peer.id), peer];
+        if (peer.id !== this.me) this.peers = [...this.peers.filter((p) => p.id !== peer.id), { ...peer, seen: Date.now() }];
         this.events.onPeers(this.peers);
         break;
       }
       case "presence":
-        this.peers = this.peers.map((p) => (p.id === Number(m.id) ? { ...p, page: String(m.page ?? "") } : p));
+        this.peers = this.peers.map((p) =>
+          p.id === Number(m.id) ? { ...p, page: String(m.page ?? ""), state: (m.state as PeerState | null) ?? null, seen: Date.now() } : p,
+        );
         this.events.onPeers(this.peers);
         break;
       case "leave":
