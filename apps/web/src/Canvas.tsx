@@ -86,7 +86,11 @@ function GradientDef({ id, gradient, w, h }: { id: string; gradient: FillGradien
   );
 }
 
-const NodeView = memo(function NodeView({ node }: { node: DiagramNode }) {
+/**
+ * `bare` leaves out the invisible hit areas the canvas uses for the pointer,
+ * so the drawing can be exported on its own.
+ */
+const NodeView = memo(function NodeView({ node, bare }: { node: DiagramNode; bare?: boolean }) {
   const { style } = node;
   const gradientId = `grad${useId().replace(/[^\w-]/g, "")}`;
   const outline = useMemo(() => nodeOutline(node), [node.type, node.w, node.h, node.path, style.rounding]);
@@ -172,7 +176,7 @@ const NodeView = memo(function NodeView({ node }: { node: DiagramNode }) {
           </>
         )
       )}
-      <rect className="hit" width={node.w} height={node.h} />
+      {!bare && <rect className="hit" width={node.w} height={node.h} />}
       {(lines.length > 0 || (rich && rich.length > 0)) && (
         <text
           className="label"
@@ -232,14 +236,14 @@ function arrowHead(tip: Point, from: Point, strokeWidth: number): string {
   return `M${tip[0]} ${tip[1]}L${bx - uy * half} ${by + ux * half}L${bx + uy * half} ${by - ux * half}Z`;
 }
 
-const EdgeView = memo(function EdgeView({ edge, route }: { edge: DiagramEdge; route: Point[] }) {
+const EdgeView = memo(function EdgeView({ edge, route, bare, paper }: { edge: DiagramEdge; route: Point[]; bare?: boolean; paper: string }) {
   const first = route[0] as Point;
   const last = route[route.length - 1] as Point;
   const [lx, ly] = midpoint(route);
   const labelWidth = measureText(edge.text, 12) + 8;
   return (
     <g data-id={edge.id}>
-      <path d={linePath(route)} className="edge-hit" />
+      {!bare && <path d={linePath(route)} className="edge-hit" />}
       <path
         d={linePath(route)}
         fill="none"
@@ -252,7 +256,7 @@ const EdgeView = memo(function EdgeView({ edge, route }: { edge: DiagramEdge; ro
       {edge.startArrow && <path d={arrowHead(first, route[1] as Point, edge.strokeWidth)} fill={edge.stroke} />}
       {edge.text && (
         <>
-          <rect x={lx - labelWidth / 2} y={ly - 9} width={labelWidth} height={18} fill="#f4f6f8" />
+          <rect x={lx - labelWidth / 2} y={ly - 9} width={labelWidth} height={18} fill={paper} />
           <text className="label" x={lx} y={ly + 4} textAnchor="middle" fontSize={12} fill={edge.stroke} fontFamily="'IBM Plex Sans', sans-serif">
             {edge.text}
           </text>
@@ -261,6 +265,24 @@ const EdgeView = memo(function EdgeView({ edge, route }: { edge: DiagramEdge; ro
     </g>
   );
 });
+
+/** The page colour on the canvas; edge labels are backed with it. */
+const PAGE_COLOR = "#f4f6f8";
+
+/** A page's shapes and connectors, in drawing order. Used by the canvas and by export. */
+export function PageShapes({ page, routes, paper, bare }: { page: DiagramPage; routes: Map<string, Point[]>; paper: string; bare?: boolean }) {
+  return (
+    <>
+      {page.nodes.map((node) => (
+        <NodeView key={node.id} node={node} bare={bare} />
+      ))}
+      {page.edges.map((edge) => {
+        const route = routes.get(edge.id);
+        return route && route.length > 1 ? <EdgeView key={edge.id} edge={edge} route={route} bare={bare} paper={paper} /> : null;
+      })}
+    </>
+  );
+}
 
 const HANDLES: [number, number][] = [
   [-1, -1], [0, -1], [1, -1],
@@ -679,13 +701,7 @@ export function Canvas(props: CanvasProps) {
           <rect className="page-shadow" x={3 / view.zoom} y={3 / view.zoom} width={page.width} height={page.height} />
           <rect className="page" width={page.width} height={page.height} />
           {showGrid && <rect width={page.width} height={page.height} fill="url(#ov-grid)" pointerEvents="none" />}
-          {page.nodes.map((node) => (
-            <NodeView key={node.id} node={node} />
-          ))}
-          {page.edges.map((edge) => {
-            const route = routes.get(edge.id);
-            return route && route.length > 1 ? <EdgeView key={edge.id} edge={edge} route={route} /> : null;
-          })}
+          <PageShapes page={page} routes={routes} paper={PAGE_COLOR} />
 
           {/* Selection */}
           <g className="selection" strokeWidth={1.5 / view.zoom}>

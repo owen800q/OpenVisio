@@ -287,6 +287,34 @@ export function App() {
     }
   }, [editor.diagram, fileName, viewer]);
 
+  /** Export the current page as SVG or PNG, or every page as one PDF. */
+  const exportAs = useCallback(
+    async (format: "svg" | "png" | "pdf") => {
+      const base = (viewer ? viewer.name.replace(/\.(vsdx|vsdm|vssx|vstx)$/i, "") : fileName.trim().replace(/\.vsdx$/i, "")) || "Drawing";
+      try {
+        const ex = await import("./exporting.js");
+        const pages = viewer
+          ? viewerPages.map((p) => ({ name: p.name, image: () => ex.viewerPageImage(viewer.doc, p) }))
+          : editor.diagram.pages.map((p) => ({ name: p.name, image: () => ex.editorPageImage(p) }));
+        if (format === "pdf") {
+          download(await ex.pdfFile(pages.map((p) => p.image()), base), `${base}.pdf`, "application/pdf");
+          return;
+        }
+        const index = viewer ? viewer.pageIndex : editor.pageIndex;
+        const current = pages[index];
+        if (!current) return;
+        const name = pages.length > 1 ? `${base} - ${current.name.replace(/[\\/:*?"<>|]/g, "_")}` : base;
+        const image = current.image();
+        if (format === "svg") download(ex.svgFile(image), `${name}.svg`, "image/svg+xml");
+        else download(await ex.pngFile(image), `${name}.png`, "image/png");
+      } catch (e) {
+        console.error(e);
+        setNotice(`The ${format.toUpperCase()} file could not be made.`);
+      }
+    },
+    [editor.diagram, editor.pageIndex, fileName, viewer, viewerPages],
+  );
+
   const editCopy = useCallback(() => {
     if (!viewer) return;
     editor.reset(importVsdx(viewer.doc));
@@ -620,6 +648,9 @@ export function App() {
         { label: "New", onSelect: newDrawing },
         { label: "Open…", shortcut: "Ctrl+O", onSelect: () => fileRef.current?.click() },
         { label: "Save as .vsdx", shortcut: "Ctrl+S", disabled: editorOff, onSelect: () => void save() },
+        { label: "Export page as PNG", separatorBefore: true, onSelect: () => void exportAs("png") },
+        { label: "Export page as SVG", onSelect: () => void exportAs("svg") },
+        { label: "Export all pages as PDF", onSelect: () => void exportAs("pdf") },
       ],
     },
     {

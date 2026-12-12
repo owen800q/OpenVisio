@@ -16,6 +16,7 @@ Early, and usable for simple diagrams.
 - Move, resize, rotate, duplicate, copy and paste, bring to front or send to back, undo and redo
 - Fill, line and text settings; several pages per drawing
 - **Save** downloads a `.vsdx` file. The drawing in progress is also kept in the browser, so a reload does not lose it.
+- **Export** (File menu): the current page as PNG or SVG, or every page as one PDF. Works for files open in the viewer too. PDF text uses the PDF's built-in Helvetica; a page with text outside Western European letters (Chinese, Cyrillic, …) is placed in the PDF as a 288 dpi picture so its text still shows.
 
 **AI agent and comments**
 
@@ -33,7 +34,7 @@ Everything happens in the browser; nothing is uploaded, except what you send to 
 
 Saved files are checked by reading them back with OpenVisio's own reader. They have not yet been opened in Microsoft Visio itself, so please report anything Visio complains about.
 
-Not there yet: export to PNG/SVG/PDF, `.vssx` stencils, grouping and alignment, theme effects (shadows, glow, bevels), line gradients, bullets and paragraph spacing, EMF/WMF images, and legacy binary `.vsd` files. See [Roadmap](#roadmap).
+Not there yet: `.vssx` stencils, grouping and alignment, theme effects (shadows, glow, bevels), line gradients, bullets and paragraph spacing, EMF/WMF images, and legacy binary `.vsd` files. See [Roadmap](#roadmap).
 
 ## Run it on your network
 
@@ -121,7 +122,7 @@ The editor does not edit ShapeSheets. It has its own small model (`editor/model.
 
 1. ~~Viewer~~
 2. ~~Authoring basics, connectors and save as `.vsdx`~~ (this version)
-3. ~~AI agent and comments~~ (this version)
+4. ~~Export to PNG, SVG and PDF~~ (this version); **grouping and alignment**; `.vssx` stencils
 4. **Export** to PNG, SVG and PDF; grouping and alignment; `.vssx` stencils
 5. **Desktop app** with Tauri, from the same code
 6. **Legacy `.vsd` import**
