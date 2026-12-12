@@ -43,7 +43,8 @@ function plain<T>(value: T): T {
   return typeof value === "object" && value !== null ? (JSON.parse(JSON.stringify(value)) as T) : value;
 }
 
-function child<T extends Y.AbstractType<unknown>>(map: Y.Map<unknown>, key: string, make: () => T): T {
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function child<T extends Y.AbstractType<any>>(map: Y.Map<unknown>, key: string, make: () => T): T {
   const existing = map.get(key);
   if (existing instanceof Y.AbstractType) return existing as T;
   const created = make();

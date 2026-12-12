@@ -22,6 +22,10 @@ Early, and usable for simple diagrams.
 - An AI agent that reviews the diagram and proposes changes you apply with one click. It works with any OpenAI-compatible endpoint: a cloud service, or a model on your own network such as Ollama or LM Studio. See [AI agent](#ai-agent).
 - Comment mode: pin comments on the diagram. Mark each one **For AI** and send them to the agent in one batch, or **Internal note** to keep a remark that is never sent anywhere.
 
+**Edit together**
+
+- **Share** a drawing and send the link to colleagues on your network. Everyone with the link edits it with you, live, and sees who else is in it. See [Shared drawings](#shared-drawings).
+
 **View**
 
 - Opens `.vsdx`, `.vsdm`, `.vssx` and `.vstx` files, by file picker or drag and drop
@@ -29,7 +33,7 @@ Early, and usable for simple diagrams.
 - Theme colours (Visio 2013 and later, including theme variants), gradient fills, rounded corners and text that mixes bold, italic, colours and sizes are drawn as Visio draws them, in the viewer and in the editor
 - **Edit a copy** turns such a file into an editable drawing. This is a simplification: groups are taken apart and connectors are routed again.
 
-Everything happens in the browser; nothing is uploaded, except what you send to the AI endpoint you set up yourself.
+Everything happens in the browser; nothing is uploaded, except a drawing you share and what you send to the AI endpoint you set up yourself.
 
 Saved files are checked by reading them back with OpenVisio's own reader. They have not yet been opened in Microsoft Visio itself, so please report anything Visio complains about.
 
@@ -60,11 +64,25 @@ Copy `target/release/openvisio` (`openvisio.exe` on Windows) to any machine; it 
 | `--port`, `-p` | `OPENVISIO_PORT` | `8080` | Port to listen on. |
 
 | `--no-open` | `OPENVISIO_NO_OPEN` | off | Windows only: do not open the app in the browser when the server starts. |
+| `--data-dir` | `OPENVISIO_DATA_DIR` | `openvisio-data` next to the program | Folder where shared drawings are stored. |
+| `--no-sharing` | `OPENVISIO_NO_SHARING` | off | Turn sharing off: the Share button is hidden and drawings stay in each person's browser. |
 | `--ai-url` | `OPENVISIO_AI_URL` | off | Base URL of an OpenAI-compatible API. Turns on the AI relay (see below). |
 | | `OPENVISIO_AI_KEY` | none | API key the relay adds to every request. |
 | `--ai-model` | `OPENVISIO_AI_MODEL` | none | Model the app suggests when it uses the relay. |
 
-The server has no login. Anyone who can reach the port can use the app, but diagrams stay in each person's browser and never reach the server.
+The server has no login. Anyone who can reach the port can use the app. Diagrams stay in each person's browser and reach the server only when someone shares one.
+
+## Shared drawings
+
+Press **Share**, enter your name, and press **Start sharing**. OpenVisio stores the drawing on the server and gives you a link such as `http://visio-server:8080/d/k7f3q9xm2bta`. Anyone who opens the link types their name once and then edits the same drawing with you:
+
+- Every change shows up for everyone within a moment. Two people can change the same shape at once: different settings (one moves it, one recolours it) both stay, and for the same setting the later change wins.
+- **Undo** takes back only your own changes, never a colleague's.
+- Avatars in the menu bar show who is in the drawing, and dots on the page tabs show who is on which page.
+- If the network drops, you keep editing. The status bar counts the changes waiting to be sent, and they are sent when the connection comes back.
+- **Save** still downloads a `.vsdx` of the drawing, for anyone in it.
+
+Anyone with the link can edit, so share it only with the people you mean to. The link cannot be guessed. Shared drawings are kept in the data folder (`--data-dir`) until it is cleared. **New** or **Open** leaves a shared drawing; the link brings you back.
 
 ## AI agent
 

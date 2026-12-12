@@ -2,14 +2,17 @@
 //!
 //! The built web app (`apps/web/dist`) is compiled into the binary, so there
 //! is nothing else to install or copy. Diagrams are opened in each visitor's
-//! browser and never reach this server.
+//! browser and reach this server only when someone shares one (`share.rs`).
 //!
 //! Optionally the server relays the AI agent's requests to one
 //! OpenAI-compatible endpoint chosen by whoever runs it (`--ai-url`). That
 //! is for endpoints that refuse calls made straight from a browser. The
 //! target is fixed at start-up, so the relay cannot be pointed elsewhere.
 
+mod share;
+
 use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -60,6 +63,14 @@ struct Args {
     /// Model the app suggests when it uses the relay.
     #[arg(long, env = "OPENVISIO_AI_MODEL")]
     ai_model: Option<String>,
+
+    /// Folder for shared drawings. Default: "openvisio-data" next to this program.
+    #[arg(long, env = "OPENVISIO_DATA_DIR")]
+    data_dir: Option<PathBuf>,
+
+    /// Turn off sharing: drawings then stay in each person's browser only.
+    #[arg(long, env = "OPENVISIO_NO_SHARING")]
+    no_sharing: bool,
 }
 
 struct Relay {
@@ -72,6 +83,7 @@ struct Relay {
 struct AppState {
     relay: Option<Relay>,
     model: Option<String>,
+    shares: Option<Arc<share::Shares>>,
 }
 
 /// Largest request the relay accepts and largest answer it passes back.
@@ -81,7 +93,7 @@ const MAX_RELAY_RESPONSE: usize = 8 * 1024 * 1024;
 // connect-src is open because the AI agent calls the endpoint each person
 // configures, straight from their browser.
 const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; img-src 'self' data: blob:; \
-     style-src 'self' 'unsafe-inline'; connect-src 'self' http: https:; object-src 'none'; \
+     style-src 'self' 'unsafe-inline'; connect-src 'self' http: https: ws: wss:; object-src 'none'; \
      base-uri 'self'; frame-ancestors 'self'";
 
 fn respond(status: StatusCode, content_type: &str, cache: &'static str, body: Body) -> Response<Body> {
@@ -275,6 +287,21 @@ async fn main() {
             if relay.key.is_some() { "with the server's key" } else { "each person brings a key" }
         );
     }
+    let shares = if args.no_sharing {
+        None
+    } else {
+        let dir = args.data_dir.clone().unwrap_or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(|p| p.join("openvisio-data")))
+                .unwrap_or_else(|| PathBuf::from("openvisio-data"))
+        });
+        Some(Arc::new(share::Shares::new(dir)))
+    };
+    match &shares {
+        Some(shares) => println!("  Shared drawings:       {}", shares.dir().display()),
+        None => println!("  Sharing:               off"),
+    }
     println!("Press Ctrl+C to stop.");
 
     if !args.no_open {
@@ -286,8 +313,13 @@ async fn main() {
         open_browser(&local);
     }
 
-    let state = Arc::new(AppState { relay, model: args.ai_model.clone() });
+    let state = Arc::new(AppState { relay, model: args.ai_model.clone(), shares });
     let app = Router::new()
+        .route("/api/share", get(share::config))
+        .route("/api/shares", post(share::create))
+        .route("/api/shares/{id}", get(share::info))
+        .route("/api/shares/{id}/live", get(share::live))
+        .route("/d/{id}", get(share::link))
         .route("/api/ai", get(ai_config))
         .route("/api/ai/chat/completions", post(ai_relay))
         .fallback(serve)
