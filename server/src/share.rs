@@ -56,7 +56,12 @@ struct Peer {
     name: String,
     color: String,
     page: String,
+    /// What the browser last said about itself: pointer, selection, view. Passed on as it is.
+    state: Value,
 }
+
+/// Largest presence state passed on, as JSON text.
+const MAX_PRESENCE: usize = 4096;
 
 struct RoomData {
     updates: Vec<Arc<Vec<u8>>>,
@@ -281,7 +286,7 @@ fn text(value: Value) -> Message {
 }
 
 fn peer_json(conn: u64, peer: &Peer) -> Value {
-    json!({ "id": conn, "name": peer.name, "color": peer.color, "page": peer.page })
+    json!({ "id": conn, "name": peer.name, "color": peer.color, "page": peer.page, "state": peer.state })
 }
 
 async fn session(shares: Arc<Shares>, id: String, mut socket: WebSocket) {
@@ -301,6 +306,7 @@ async fn session(shares: Arc<Shares>, id: String, mut socket: WebSocket) {
         name: clip(hello["name"].as_str().unwrap_or("Someone"), 60),
         color: if color.starts_with('#') && color[1..].bytes().all(|b| b.is_ascii_hexdigit()) { color } else { "#6b7580".into() },
         page: clip(hello["page"].as_str().unwrap_or(""), 64),
+        state: Value::Null,
     };
     let Some(room) = shares.room(&id) else { return };
     let conn = shares.next_conn.fetch_add(1, Ordering::Relaxed);
@@ -391,10 +397,15 @@ async fn handle(shares: &Shares, room: &Arc<Room>, conn: u64, socket: &mut WebSo
             let Ok(v) = serde_json::from_str::<Value>(&t) else { return true };
             if v["t"] == "presence" {
                 let page = clip(v["page"].as_str().unwrap_or(""), 64);
+                let state = match &v["state"] {
+                    Value::Object(_) if v["state"].to_string().len() <= MAX_PRESENCE => v["state"].clone(),
+                    _ => Value::Null,
+                };
                 let peer = {
                     let mut data = room.data.lock().unwrap();
                     data.peers.get_mut(&conn).map(|p| {
                         p.page = page;
+                        p.state = state;
                         p.clone()
                     })
                 };

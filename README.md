@@ -80,6 +80,8 @@ Press **Share**, enter your name, and press **Start sharing**. OpenVisio stores 
 - Every change shows up for everyone within a moment. Two people can change the same shape at once: different settings (one moves it, one recolours it) both stay, and for the same setting the later change wins.
 - **Undo** takes back only your own changes, never a colleague's.
 - Avatars in the menu bar show who is in the drawing, and dots on the page tabs show who is on which page.
+- Everyone's pointer moves on the page with their name. What they select gets an outline in their colour, marked "moving" while they drag it and "typing" while they edit its text, with the words appearing as they type.
+- Click someone's avatar to **follow** them: your view goes to their page and stays where they look until you click, scroll or press **Stop**.
 - If the network drops, you keep editing. The status bar counts the changes waiting to be sent, and they are sent when the connection comes back.
 - **Save** still downloads a `.vsdx` of the drawing, for anyone in it.
 
