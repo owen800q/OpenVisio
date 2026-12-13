@@ -3,6 +3,7 @@
  * document in step with everyone else's, and reconnects when the network drops.
  */
 import * as Y from "yjs";
+import { ownerKey } from "./identity.js";
 
 export type ShareStatus = "connecting" | "live" | "reconnecting";
 
@@ -30,6 +31,17 @@ export interface Peer {
   state?: PeerState | null;
   /** When their state last changed here, in milliseconds. */
   seen?: number;
+  /** They shared the drawing. */
+  owner?: boolean;
+}
+
+export type Access = "edit" | "view";
+
+/** Why the server closed the drawing: a new link replaced this one, or the owner stopped sharing. */
+export interface Ended {
+  reason: "relinked" | "stopped";
+  /** Who shared it, for "Wika stopped sharing". */
+  by: string;
 }
 
 export interface ShareInfo {
@@ -50,6 +62,10 @@ export interface SessionEvents {
   onStatus(status: ShareStatus, waiting: number): void;
   onPeers(peers: Peer[]): void;
   onError(message: string): void;
+  /** Who may change the drawing, and whether this browser is its owner. */
+  onAccess(access: Access, owner: boolean): void;
+  /** The server closed the drawing; it will not reconnect. */
+  onEnded(ended: Ended): void;
 }
 
 export async function fetchShareEnabled(): Promise<boolean> {
@@ -87,6 +103,31 @@ export async function createShare(update: Uint8Array, name: string, owner: strin
   return { id: body.id, ownerKey: body.ownerKey };
 }
 
+async function ownerRequest(id: string, path: string, init: RequestInit): Promise<Record<string, unknown>> {
+  const key = ownerKey(id);
+  if (!key) throw new Error("Only the person who shared this drawing can do that, from the browser they shared it from.");
+  const response = await fetch(`./api/shares/${id}${path}`, { ...init, headers: { ...init.headers, "X-Owner-Key": key } });
+  const body = (await response.json().catch(() => ({}))) as Record<string, unknown> & { error?: { message?: string } };
+  if (!response.ok) throw new Error(body.error?.message ?? "The server refused the change.");
+  return body;
+}
+
+export async function setShareAccess(id: string, access: Access): Promise<void> {
+  await ownerRequest(id, "/access", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ access }) });
+}
+
+/** A new link for the drawing; the old one stops working. Returns the new id. */
+export async function relinkShare(id: string): Promise<string> {
+  const body = await ownerRequest(id, "/relink", { method: "POST" });
+  if (typeof body.id !== "string") throw new Error("The server did not return a new link.");
+  return body.id;
+}
+
+/** Remove the drawing from the server. */
+export async function stopShare(id: string): Promise<void> {
+  await ownerRequest(id, "", { method: "DELETE" });
+}
+
 export function shareLink(id: string): string {
   return new URL(`/d/${id}`, window.location.href).href;
 }
@@ -109,6 +150,7 @@ export class SharedSession {
   private timer: ReturnType<typeof setTimeout> | null = null;
   private closed = false;
   private me = 0;
+  private owner = false;
   private page = "";
   private state: PeerState = {};
   private presenceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -157,6 +199,7 @@ export class SharedSession {
 
   destroy(): void {
     this.closed = true;
+    if (this.socket) this.socket.onmessage = null;
     if (this.timer) clearTimeout(this.timer);
     if (this.presenceTimer) clearTimeout(this.presenceTimer);
     this.socket?.close();
@@ -188,7 +231,7 @@ export class SharedSession {
     socket.binaryType = "arraybuffer";
     this.socket = socket;
     socket.onopen = () => {
-      socket.send(JSON.stringify({ t: "hello", name: this.identity.name, color: this.identity.color, page: this.page }));
+      socket.send(JSON.stringify({ t: "hello", name: this.identity.name, color: this.identity.color, page: this.page, ownerKey: ownerKey(this.id) }));
     };
     socket.onmessage = (event) => {
       if (event.data instanceof ArrayBuffer) {
@@ -215,6 +258,8 @@ export class SharedSession {
     switch (m.t) {
       case "welcome":
         this.me = Number(m.you);
+        this.owner = m.owner === true;
+        this.events.onAccess(m.access === "view" ? "view" : "edit", this.owner);
         this.peers = ((m.peers as Peer[]) ?? []).map((p) => ({ ...p, seen: Date.now() }));
         this.events.onPeers(this.peers);
         break;
@@ -254,6 +299,16 @@ export class SharedSession {
       case "leave":
         this.peers = this.peers.filter((p) => p.id !== Number(m.id));
         this.events.onPeers(this.peers);
+        break;
+      case "access":
+        this.events.onAccess(m.access === "view" ? "view" : "edit", this.owner);
+        break;
+      case "closed":
+        this.closed = true;
+        this.open = false;
+        this.peers = [];
+        this.events.onPeers(this.peers);
+        this.events.onEnded({ reason: m.reason === "relinked" ? "relinked" : "stopped", by: String(m.by ?? "") });
         break;
       case "error":
         this.events.onError(String(m.message ?? "The server refused a change."));

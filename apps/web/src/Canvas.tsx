@@ -333,6 +333,8 @@ export interface CanvasProps {
   onCommentAt(point: Point, node: string | undefined): void;
   /** The text being typed into a shape, as it is typed; null when typing ends. */
   onTyping?(text: string | null): void;
+  /** Look only: dragging pans, and nothing on the page can be changed. */
+  readOnly?: boolean;
 }
 
 function snap(value: number, off: boolean): number {
@@ -348,7 +350,7 @@ function topNodeAt(page: DiagramPage, point: Point, except?: string): DiagramNod
 }
 
 export function Canvas(props: CanvasProps) {
-  const { editor, tool, setTool, view, setView, showGrid, edgeDefaults, editing, setEditing, onDropShape, onPointerAt, onCommentAt, onTyping } = props;
+  const { editor, tool, setTool, view, setView, showGrid, edgeDefaults, editing, setEditing, onDropShape, onPointerAt, onCommentAt, onTyping, readOnly } = props;
   const { page, selection } = editor;
   const svgRef = useRef<SVGSVGElement>(null);
   const drag = useRef<Drag | null>(null);
@@ -410,7 +412,7 @@ export function Canvas(props: CanvasProps) {
     const target = e.target as Element;
     svg.setPointerCapture(e.pointerId);
 
-    if (e.button === 1 || e.button === 2 || tool === "pan" || spaceDown) {
+    if (e.button === 1 || e.button === 2 || tool === "pan" || spaceDown || readOnly) {
       drag.current = { kind: "pan", startX: e.clientX, startY: e.clientY, view };
       return;
     }
@@ -652,7 +654,7 @@ export function Canvas(props: CanvasProps) {
   };
 
   const onDoubleClick = (e: React.MouseEvent<SVGSVGElement>) => {
-    if (tool !== "select") return;
+    if (tool !== "select" || readOnly) return;
     // The pointer is captured by the canvas while pressed, so look up what is under it.
     const id = document.elementFromPoint(e.clientX, e.clientY)?.closest("[data-id]")?.getAttribute("data-id");
     if (id) {
@@ -688,7 +690,7 @@ export function Canvas(props: CanvasProps) {
         }}
         onDrop={(e) => {
           const key = e.dataTransfer.getData(DRAG_TYPE);
-          if (!key) return;
+          if (!key || readOnly) return;
           e.preventDefault();
           const [x, y] = pagePoint(e);
           onDropShape(key, [snap(x, e.altKey), snap(y, e.altKey)]);

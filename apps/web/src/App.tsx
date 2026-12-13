@@ -101,6 +101,15 @@ export function App() {
   const [pointerDown, setPointerDown] = useState(false);
   const [following, setFollowing] = useState<number | null>(null);
   const followed = following === null ? undefined : shared.peers.find((p) => p.id === following);
+  const ownerPeer = shared.peers.find((p) => p.owner);
+  const loadingShared = shared.loading;
+
+  // After leaving or stopping a shared drawing, the drawing on screen is kept in this browser again.
+  const wasShared = useRef<string | null>(null);
+  useEffect(() => {
+    if (wasShared.current && !shared.id) setLocalMode(true);
+    wasShared.current = shared.id;
+  }, [shared.id]);
 
   /** Close the shared drawing before opening another one. False when the person changes their mind. */
   const leaveShared = useCallback((): boolean => {
@@ -647,6 +656,7 @@ export function App() {
       return;
     }
     if (viewer || isTyping(e.target) || editing) return;
+    if (shared.readOnly && !(mod && (key === "a" || key === "c"))) return;
     if (mod) {
       if (key === "z") {
         e.preventDefault();
@@ -724,14 +734,15 @@ export function App() {
   }, []);
 
   // ----- menus -----
-  const editorOff = viewer !== null;
+  // Off while viewing another app's file, and in a shared drawing this person may only look at.
+  const editorOff = viewer !== null || shared.readOnly;
   const menus: Menu[] = [
     {
       label: "File",
       items: [
         { label: "New", onSelect: newDrawing },
         { label: "Open…", shortcut: "Ctrl+O", onSelect: () => fileRef.current?.click() },
-        { label: "Save as .vsdx", shortcut: "Ctrl+S", disabled: editorOff, onSelect: () => void save() },
+        { label: "Save as .vsdx", shortcut: "Ctrl+S", disabled: viewer !== null, onSelect: () => void save() },
         { label: "Export page as PNG", separatorBefore: true, onSelect: () => void exportAs("png") },
         { label: "Export page as SVG", onSelect: () => void exportAs("svg") },
         { label: "Export all pages as PDF", onSelect: () => void exportAs("pdf") },
@@ -827,9 +838,19 @@ export function App() {
           )}
           <span className="saved">
             {shared.id && !viewer ? (
-              <span className={`live-badge${shared.status === "live" ? "" : " amber"}`}>
+              <span className={`live-badge${shared.status === "live" && !shared.ended ? "" : " amber"}`}>
                 <i />
-                {shared.status === "live" ? "Shared · Live" : shared.status === "connecting" ? "Connecting…" : "Reconnecting…"}
+                {shared.ended
+                  ? "Sharing ended"
+                  : shared.status === "live"
+                    ? shared.access === "view"
+                      ? shared.owner
+                        ? "Shared · View-only link"
+                        : "Shared · View only"
+                      : "Shared · Live"
+                    : shared.status === "connecting"
+                      ? "Connecting…"
+                      : "Reconnecting…"}
               </span>
             ) : viewer ? "Read-only" : saved === "saved" ? "● Kept in this browser" : saved === "failed" ? "Not kept in this browser" : saved === "saving" ? "Saving…" : ""}
           </span>
@@ -860,7 +881,7 @@ export function App() {
         <div className="quick">
           <button type="button" className="btn" onClick={newDrawing}>New</button>
           <button type="button" className="btn" onClick={() => fileRef.current?.click()}>Open</button>
-          <button type="button" className="btn primary" disabled={editorOff} onClick={() => void save()} title="Download as a Visio .vsdx file">
+          <button type="button" className="btn primary" disabled={viewer !== null} onClick={() => void save()} title="Download as a Visio .vsdx file">
             Save
           </button>
         </div>
@@ -985,6 +1006,7 @@ export function App() {
               onDropShape={addShape}
               onPointerAt={setPointer}
               onTyping={setTyping}
+              readOnly={shared.readOnly}
               onCommentAt={(point, node) => {
                 const draft: CommentDraft = { point };
                 if (node) draft.target = node;
@@ -1005,6 +1027,30 @@ export function App() {
               onCancel={() => setCommentDraft(null)}
             />
             {shared.id && <PresenceLayer page={page} view={view} peers={shared.peers} />}
+            {shared.id && (shared.ended || (shared.readOnly && !loadingShared)) && (
+              <div className="share-banner" role="status">
+                <span>
+                  {shared.ended?.reason === "stopped"
+                    ? `${shared.ended.by || "The owner"} stopped sharing this drawing. What you see here is the last version.`
+                    : shared.ended
+                      ? "The owner replaced the link to this drawing, so this one no longer works. Ask them for the new link."
+                      : `View only: ${ownerPeer ? ownerPeer.name : "the owner"} lets people with this link look at the drawing but not change it.`}
+                </span>
+                <button type="button" className="btn" onClick={() => void save()}>Download a copy</button>
+                {shared.ended && (
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => {
+                      shared.leave();
+                      restoreLocalRef.current();
+                    }}
+                  >
+                    Close
+                  </button>
+                )}
+              </div>
+            )}
             {followed && (
               <div className="follow-banner" style={{ background: followed.color }}>
                 Following {followed.name}
