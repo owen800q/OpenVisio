@@ -85,7 +85,13 @@ Press **Share**, enter your name, and press **Start sharing**. OpenVisio stores 
 - If the network drops, you keep editing. The status bar counts the changes waiting to be sent, and they are sent when the connection comes back.
 - **Save** still downloads a `.vsdx` of the drawing, for anyone in it.
 
-Anyone with the link can edit, so share it only with the people you mean to. The link cannot be guessed. Shared drawings are kept in the data folder (`--data-dir`) until it is cleared. **New** or **Open** leaves a shared drawing; the link brings you back.
+The person who pressed Start sharing is its owner. In the Share dialog the owner can:
+
+- switch **People with the link can** between **Edit** and **View only**. With View only, others can look, pan, zoom and download a copy, but only the owner can change the drawing.
+- press **New link**: the drawing gets a new address and the old link stops working. People still on the old link are told to ask for the new one.
+- press **Stop sharing**: the drawing is removed from the server and stays in the owner's browser. Everyone else is told that sharing ended, and can still download a copy.
+
+The owner is recognised by a key kept in the browser that shared the drawing, so these controls work only from that browser. The link cannot be guessed, but anyone who has it can open the drawing, so share it only with the people you mean to. Shared drawings are kept in the data folder (`--data-dir`) until sharing is stopped. **New** or **Open** leaves a shared drawing; the link brings you back.
 
 ## AI agent
 

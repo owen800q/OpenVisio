@@ -9,6 +9,9 @@
 //!   <id>.ydoc  the updates, each as a 4-byte little-endian length and the bytes
 //!   <id>.json  name, who shared it, the owner key, when it was made
 //!
+//! The browser that shared a drawing holds its owner key. Only the owner can
+//! make the link view-only, replace the link, or stop sharing.
+//!
 //! WebSocket messages (`/api/shares/<id>/live`):
 //!   binary 0x01 + update       a change, both ways
 //!   binary 0x02 + u32 + state  from a browser: the whole document, replacing
@@ -58,6 +61,8 @@ struct Peer {
     page: String,
     /// What the browser last said about itself: pointer, selection, view. Passed on as it is.
     state: Value,
+    /// Holds the owner key.
+    owner: bool,
 }
 
 /// Largest presence state passed on, as JSON text.
@@ -67,7 +72,12 @@ struct RoomData {
     updates: Vec<Arc<Vec<u8>>>,
     bytes: usize,
     peers: HashMap<u64, Peer>,
+    /// People with the link can look but not change anything; the owner still can.
+    view_only: bool,
 }
+
+/// Sender id for messages from the server itself, which go to everyone.
+const SERVER: u64 = 0;
 
 struct Room {
     id: String,
@@ -148,12 +158,13 @@ impl Shares {
             return Some(room.clone());
         }
         let bytes = std::fs::read(self.doc_path(id)).ok()?;
+        let view_only = self.read_meta(id).is_some_and(|m| m["access"] == "view");
         let updates = decode_updates(&bytes);
         let total = updates.iter().map(|u| u.len()).sum();
         let (tx, _) = broadcast::channel(1024);
         let room = Arc::new(Room {
             id: id.to_string(),
-            data: Mutex::new(RoomData { updates, bytes: total, peers: HashMap::new() }),
+            data: Mutex::new(RoomData { updates, bytes: total, peers: HashMap::new(), view_only }),
             tx,
         });
         rooms.insert(id.to_string(), room.clone());
@@ -234,6 +245,7 @@ pub async fn create(
         "name": clip(query.name.as_deref().unwrap_or(""), 200),
         "ownerName": clip(query.owner.as_deref().unwrap_or(""), 60),
         "ownerKey": owner_key,
+        "access": "edit",
         "created": now_ms(),
     });
     let written = std::fs::write(shares.meta_path(&id), meta.to_string())
@@ -281,12 +293,120 @@ pub async fn live(State(state): State<Arc<AppState>>, Path(id): Path<String>, ws
     })
 }
 
+fn owner_key_matches(meta: &Value, key: Option<&str>) -> bool {
+    let Some(expected) = meta["ownerKey"].as_str() else { return false };
+    let Some(key) = key else { return false };
+    // Compare every byte, so the time taken does not tell how much was right.
+    expected.len() == key.len() && expected.bytes().zip(key.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
+}
+
+/// The drawing's meta file, if `headers` carry its owner key; otherwise the error to answer with.
+fn check_owner(shares: &Shares, id: &str, headers: &HeaderMap) -> Result<Value, Response> {
+    let meta = if valid_id(id) { shares.read_meta(id) } else { None };
+    let Some(meta) = meta else {
+        return Err(json_error(StatusCode::NOT_FOUND, "This shared drawing does not exist."));
+    };
+    let key = headers.get("x-owner-key").and_then(|v| v.to_str().ok());
+    if !owner_key_matches(&meta, key) {
+        return Err(json_error(StatusCode::FORBIDDEN, "Only the person who shared this drawing can do that."));
+    }
+    Ok(meta)
+}
+
+fn write_meta(shares: &Shares, id: &str, meta: &Value) -> std::io::Result<()> {
+    let tmp = shares.dir.join(format!("{id}.json.tmp"));
+    std::fs::write(&tmp, meta.to_string())?;
+    std::fs::rename(tmp, shares.meta_path(id))
+}
+
+/// Tell everyone in the drawing it is closed here, and disconnect them.
+fn close_room(shares: &Shares, id: &str, notice: Value) {
+    let room = shares.rooms.lock().unwrap().remove(id);
+    if let Some(room) = room {
+        let _ = room.tx.send((SERVER, text(notice)));
+        let _ = room.tx.send((SERVER, Message::Close(None)));
+    }
+}
+
+#[derive(serde::Deserialize)]
+pub struct AccessBody {
+    access: String,
+}
+
+/// `POST /api/shares/<id>/access` `{"access":"edit"|"view"}`, by the owner.
+pub async fn set_access(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<AccessBody>,
+) -> Response {
+    let Some(shares) = &state.shares else {
+        return json_error(StatusCode::NOT_FOUND, "Sharing is turned off on this server.");
+    };
+    let mut meta = match check_owner(shares, &id, &headers) {
+        Ok(meta) => meta,
+        Err(response) => return response,
+    };
+    let view_only = match body.access.as_str() {
+        "view" => true,
+        "edit" => false,
+        _ => return json_error(StatusCode::BAD_REQUEST, "Access must be \"edit\" or \"view\"."),
+    };
+    meta["access"] = if view_only { "view" } else { "edit" }.into();
+    if write_meta(shares, &id, &meta).is_err() {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "The server could not save the change.");
+    }
+    let room = shares.rooms.lock().unwrap().get(&id).cloned();
+    if let Some(room) = room {
+        room.data.lock().unwrap().view_only = view_only;
+        let _ = room.tx.send((SERVER, text(json!({ "t": "access", "access": meta["access"] }))));
+    }
+    crate::json(StatusCode::OK, json!({ "access": meta["access"] }).to_string())
+}
+
+/// `POST /api/shares/<id>/relink`, by the owner: a new address; the old one stops working.
+pub async fn relink(State(state): State<Arc<AppState>>, Path(id): Path<String>, headers: HeaderMap) -> Response {
+    let Some(shares) = &state.shares else {
+        return json_error(StatusCode::NOT_FOUND, "Sharing is turned off on this server.");
+    };
+    if let Err(response) = check_owner(shares, &id, &headers) {
+        return response;
+    }
+    let mut next = random_text(12);
+    while shares.doc_path(&next).exists() {
+        next = random_text(12);
+    }
+    close_room(shares, &id, json!({ "t": "closed", "reason": "relinked" }));
+    let moved = std::fs::rename(shares.doc_path(&id), shares.doc_path(&next))
+        .and_then(|_| std::fs::rename(shares.meta_path(&id), shares.meta_path(&next)));
+    if let Err(error) = moved {
+        eprintln!("Cannot move shared drawing {id}: {error}");
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "The server could not make a new link.");
+    }
+    crate::json(StatusCode::OK, json!({ "id": next }).to_string())
+}
+
+/// `DELETE /api/shares/<id>`, by the owner: the drawing is removed from the server.
+pub async fn stop(State(state): State<Arc<AppState>>, Path(id): Path<String>, headers: HeaderMap) -> Response {
+    let Some(shares) = &state.shares else {
+        return json_error(StatusCode::NOT_FOUND, "Sharing is turned off on this server.");
+    };
+    let meta = match check_owner(shares, &id, &headers) {
+        Ok(meta) => meta,
+        Err(response) => return response,
+    };
+    close_room(shares, &id, json!({ "t": "closed", "reason": "stopped", "by": meta["ownerName"] }));
+    let _ = std::fs::remove_file(shares.doc_path(&id));
+    let _ = std::fs::remove_file(shares.meta_path(&id));
+    crate::json(StatusCode::OK, json!({ "stopped": true }).to_string())
+}
+
 fn text(value: Value) -> Message {
     Message::Text(value.to_string().into())
 }
 
 fn peer_json(conn: u64, peer: &Peer) -> Value {
-    json!({ "id": conn, "name": peer.name, "color": peer.color, "page": peer.page, "state": peer.state })
+    json!({ "id": conn, "name": peer.name, "color": peer.color, "page": peer.page, "state": peer.state, "owner": peer.owner })
 }
 
 async fn session(shares: Arc<Shares>, id: String, mut socket: WebSocket) {
@@ -307,20 +427,28 @@ async fn session(shares: Arc<Shares>, id: String, mut socket: WebSocket) {
         color: if color.starts_with('#') && color[1..].bytes().all(|b| b.is_ascii_hexdigit()) { color } else { "#6b7580".into() },
         page: clip(hello["page"].as_str().unwrap_or(""), 64),
         state: Value::Null,
+        owner: shares.read_meta(&id).is_some_and(|meta| owner_key_matches(&meta, hello["ownerKey"].as_str())),
     };
     let Some(room) = shares.room(&id) else { return };
     let conn = shares.next_conn.fetch_add(1, Ordering::Relaxed);
 
     // Join under the lock, so no update falls between the copy and the subscription.
-    let (mut rx, stored, others) = {
+    let (mut rx, stored, others, view_only) = {
         let mut data = room.data.lock().unwrap();
         let others: Vec<Value> = data.peers.iter().map(|(c, p)| peer_json(*c, p)).collect();
         data.peers.insert(conn, peer.clone());
         let _ = room.tx.send((conn, text(json!({ "t": "join", "peer": peer_json(conn, &peer) }))));
-        (room.tx.subscribe(), data.updates.clone(), others)
+        (room.tx.subscribe(), data.updates.clone(), others, data.view_only)
     };
 
-    let mut ok = socket.send(text(json!({ "t": "welcome", "you": conn, "peers": others }))).await.is_ok();
+    let welcome = json!({
+        "t": "welcome",
+        "you": conn,
+        "peers": others,
+        "owner": peer.owner,
+        "access": if view_only { "view" } else { "edit" },
+    });
+    let mut ok = socket.send(text(welcome)).await.is_ok();
     for update in &stored {
         if !ok {
             break;
@@ -339,9 +467,13 @@ async fn session(shares: Arc<Shares>, id: String, mut socket: WebSocket) {
         tokio::select! {
             incoming = socket.recv() => {
                 let Some(Ok(message)) = incoming else { break };
-                ok = handle(&shares, &room, conn, &mut socket, message).await;
+                ok = handle(&shares, &room, conn, peer.owner, &mut socket, message).await;
             }
             outgoing = rx.recv() => match outgoing {
+                Ok((_, Message::Close(_))) => {
+                    let _ = socket.send(Message::Close(None)).await;
+                    break;
+                }
                 Ok((from, message)) if from != conn => ok = socket.send(message).await.is_ok(),
                 Ok(_) => {}
                 // Fell too far behind: close, and the browser reconnects and catches up.
@@ -355,13 +487,15 @@ async fn session(shares: Arc<Shares>, id: String, mut socket: WebSocket) {
 }
 
 /// One message from a browser. False ends the connection.
-async fn handle(shares: &Shares, room: &Arc<Room>, conn: u64, socket: &mut WebSocket, message: Message) -> bool {
+async fn handle(shares: &Shares, room: &Arc<Room>, conn: u64, owner: bool, socket: &mut WebSocket, message: Message) -> bool {
     match message {
         Message::Binary(bytes) if bytes.first() == Some(&1) && bytes.len() > 1 => {
             let update = bytes[1..].to_vec();
             let refused = {
                 let mut data = room.data.lock().unwrap();
-                if data.bytes + update.len() > MAX_DRAWING {
+                if data.view_only && !owner {
+                    Some("This drawing is view only, so your change was not kept.")
+                } else if data.bytes + update.len() > MAX_DRAWING {
                     Some("The drawing has reached the server's size limit, so the last change was not kept.")
                 } else if let Err(error) = shares.append(&room.id, &update) {
                     eprintln!("Cannot store a change to shared drawing {}: {error}", room.id);
@@ -382,7 +516,7 @@ async fn handle(shares: &Shares, room: &Arc<Room>, conn: u64, socket: &mut WebSo
             let base = u32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]) as usize;
             let snapshot = Arc::new(bytes[5..].to_vec());
             let mut data = room.data.lock().unwrap();
-            if base == 0 || base > data.updates.len() {
+            if base == 0 || base > data.updates.len() || (data.view_only && !owner) {
                 return true;
             }
             let mut next = vec![snapshot];
@@ -441,5 +575,15 @@ mod tests {
         assert!(valid_id(&id));
         assert!(!valid_id("../etc/passw"));
         assert!(!valid_id("short"));
+    }
+
+    #[test]
+    fn owner_key_is_checked() {
+        let meta = json!({ "ownerKey": "abc123" });
+        assert!(owner_key_matches(&meta, Some("abc123")));
+        assert!(!owner_key_matches(&meta, Some("abc124")));
+        assert!(!owner_key_matches(&meta, Some("abc12")));
+        assert!(!owner_key_matches(&meta, None));
+        assert!(!owner_key_matches(&json!({}), Some("")));
     }
 }

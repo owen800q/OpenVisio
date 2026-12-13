@@ -50,3 +50,38 @@ export function isOwner(id: string): boolean {
     return false;
   }
 }
+
+function ownedKeys(): Record<string, string> {
+  try {
+    return JSON.parse(localStorage.getItem("openvisio.owned") ?? "{}") as Record<string, string>;
+  } catch {
+    return {};
+  }
+}
+
+function saveOwnedKeys(keys: Record<string, string>): void {
+  try {
+    localStorage.setItem("openvisio.owned", JSON.stringify(keys));
+  } catch {
+    // See saveOwnerKey.
+  }
+}
+
+export function ownerKey(id: string): string | undefined {
+  return ownedKeys()[id];
+}
+
+/** The drawing got a new link: its owner key now goes with the new id. */
+export function moveOwnerKey(from: string, to: string): void {
+  const keys = ownedKeys();
+  if (keys[from] === undefined) return;
+  keys[to] = keys[from] as string;
+  delete keys[from];
+  saveOwnedKeys(keys);
+}
+
+export function forgetOwnerKey(id: string): void {
+  const keys = ownedKeys();
+  delete keys[id];
+  saveOwnedKeys(keys);
+}

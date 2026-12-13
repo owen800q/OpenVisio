@@ -82,6 +82,18 @@ export function ShareDialog({ shared, fileName, pageNames, onClose }: { shared: 
     }
   };
 
+  const act = async (step: () => Promise<void>) => {
+    setBusy(true);
+    setError(null);
+    try {
+      await step();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "That did not work.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const link = shared.id ? shareLink(shared.id) : "";
   const copy = async () => {
     try {
@@ -133,7 +145,28 @@ export function ShareDialog({ shared, fileName, pageNames, onClose }: { shared: 
                 <button type="button" className="btn primary" onClick={() => void copy()}>{copied ? "✓ Copied" : "Copy link"}</button>
               </div>
             </div>
-            <p className="muted">Anyone with this link can edit the drawing.</p>
+            <div className="field">
+              <span>People with the link can</span>
+              {shared.owner ? (
+                <div className="seg" role="radiogroup" aria-label="People with the link can">
+                  {(["edit", "view"] as const).map((a) => (
+                    <button
+                      type="button"
+                      key={a}
+                      role="radio"
+                      aria-checked={shared.access === a}
+                      className={shared.access === a ? "on" : undefined}
+                      disabled={busy}
+                      onClick={() => void act(() => shared.setAccess(a))}
+                    >
+                      {a === "edit" ? "Edit" : "View only"}
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <p className="muted">{shared.access === "edit" ? "Edit the drawing." : "Look at the drawing. Only the person who shared it can change it."}</p>
+              )}
+            </div>
             <div className="field">
               <span>In this drawing now</span>
               <ul className="people">
@@ -147,12 +180,45 @@ export function ShareDialog({ shared, fileName, pageNames, onClose }: { shared: 
                   <li key={p.id}>
                     <Avatar name={p.name} color={p.color} size={24} />
                     {p.name}
+                    {p.owner && <span className="muted">(owner)</span>}
                     <span className="where">{pageNames.get(p.page) ?? ""}</span>
                   </li>
                 ))}
               </ul>
             </div>
+            {error && <p className="share-error">{error}</p>}
             <div className="dfoot">
+              {shared.owner && (
+                <>
+                  <button
+                    type="button"
+                    className="btn danger left"
+                    disabled={busy}
+                    onClick={() => {
+                      if (window.confirm("Stop sharing? Everyone else is disconnected, and the drawing is removed from the server. It stays here, in this browser.")) {
+                        void act(async () => {
+                          await shared.stopSharing();
+                          onClose();
+                        });
+                      }
+                    }}
+                  >
+                    Stop sharing
+                  </button>
+                  <button
+                    type="button"
+                    className="btn line"
+                    disabled={busy}
+                    onClick={() => {
+                      if (window.confirm("Make a new link? The current link stops working, and people who are in the drawing now need the new link to come back.")) {
+                        void act(() => shared.newLink());
+                      }
+                    }}
+                  >
+                    New link
+                  </button>
+                </>
+              )}
               <button type="button" className="btn primary" onClick={onClose}>Done</button>
             </div>
           </>

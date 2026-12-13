@@ -5,8 +5,23 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { Diagram } from "@openvisio/core";
 import type { Editor } from "../store.js";
-import { saveIdentity, saveOwnerKey, type Identity } from "./identity.js";
-import { createShare, fetchShareEnabled, fetchShareInfo, LOCAL, SharedSession, type Peer, type PeerState, type ShareInfo, type ShareStatus } from "./session.js";
+import { forgetOwnerKey, moveOwnerKey, saveIdentity, saveOwnerKey, type Identity } from "./identity.js";
+import {
+  createShare,
+  fetchShareEnabled,
+  fetchShareInfo,
+  LOCAL,
+  relinkShare,
+  setShareAccess,
+  SharedSession,
+  stopShare,
+  type Access,
+  type Ended,
+  type Peer,
+  type PeerState,
+  type ShareInfo,
+  type ShareStatus,
+} from "./session.js";
 import { encodeDiagram, readDiagram, readName, writeDiagram, writeName } from "./ydiagram.js";
 
 export interface Shared {
@@ -31,6 +46,18 @@ export interface Shared {
   cancelJoin(): void;
   /** Tell the others where this person's pointer, selection and view are. */
   setPresence(state: PeerState): void;
+  /** Whether people with the link can edit or only look. */
+  access: Access;
+  /** This browser shared the drawing and holds its owner key. */
+  owner: boolean;
+  /** Changes made here are not kept: a view-only link, or sharing has ended. */
+  readOnly: boolean;
+  /** The owner replaced the link or stopped sharing. */
+  ended: Ended | null;
+  setAccess(access: Access): Promise<void>;
+  newLink(): Promise<void>;
+  /** Remove the drawing from the server; it stays here as a drawing in this browser. */
+  stopSharing(): Promise<void>;
 }
 
 /** The `?d=` id in the address, read once at start-up. */
@@ -65,6 +92,14 @@ export function useShared(
   const [waiting, setWaiting] = useState(0);
   const [peers, setPeers] = useState<Peer[]>([]);
   const [me, setMe] = useState<Identity | null>(null);
+  const [access, setAccessState] = useState<Access>("edit");
+  const [owner, setOwner] = useState(false);
+  const [ended, setEnded] = useState<Ended | null>(null);
+  /** This browser asked the server to close the drawing, so the closing is no surprise. */
+  const closing = useRef(false);
+  const readOnly = ended !== null || (access === "view" && !owner);
+  const readOnlyRef = useRef(readOnly);
+  readOnlyRef.current = readOnly;
 
   /** The diagram the shared document holds, as last written or read. */
   const base = useRef<Diagram | null>(null);
@@ -153,10 +188,20 @@ export function useShared(
       },
       onPeers: setPeers,
       onError: (message) => opts.current.onNotice(message),
+      onAccess(next, isOwner) {
+        setAccessState(next);
+        setOwner(isOwner);
+      },
+      onEnded(why) {
+        if (closing.current) return;
+        setEnded(why);
+      },
     });
     s.undo.on("stack-item-added", () => editorRef.current.historyChanged());
     s.undo.on("stack-item-popped", () => editorRef.current.historyChanged());
     setMe(identity);
+    setEnded(null);
+    closing.current = false;
     setSession(s);
     setUrlId(id);
   }, []);
@@ -170,13 +215,18 @@ export function useShared(
   useEffect(() => {
     if (!session?.synced || !base.current) return;
     if (editor.diagram === base.current) return;
+    if (readOnlyRef.current) {
+      // Nothing changes in a drawing this person may only look at.
+      editor.applyRemote(base.current);
+      return;
+    }
     if (!editor.lastChangeMerged) session.undo.stopCapturing();
     writeDiagram(session.doc, base.current, editor.diagram, LOCAL);
     base.current = editor.diagram;
   }, [editor.diagram, editor.lastChangeMerged, session, loading]);
 
   useEffect(() => {
-    if (session?.synced && options.fileName) writeName(session.doc, options.fileName, LOCAL);
+    if (session?.synced && options.fileName && !readOnlyRef.current) writeName(session.doc, options.fileName, LOCAL);
   }, [options.fileName, session, loading]);
 
   const setPresence = useCallback((state: PeerState) => {
@@ -211,9 +261,46 @@ export function useShared(
     setSession(null);
     setPeers([]);
     setLoading(false);
+    setEnded(null);
+    setAccessState("edit");
+    setOwner(false);
     editorRef.current.setHistory(null);
     setUrlId(null);
   }, [session]);
+
+  const setAccess = useCallback(
+    async (next: Access) => {
+      if (session) await setShareAccess(session.id, next);
+    },
+    [session],
+  );
+
+  const newLink = useCallback(async () => {
+    if (!session || !me) return;
+    closing.current = true;
+    try {
+      const id = await relinkShare(session.id);
+      moveOwnerKey(session.id, id);
+      session.destroy();
+      base.current = null;
+      editorRef.current.setHistory(null);
+      open(id, me);
+    } finally {
+      closing.current = false;
+    }
+  }, [session, me, open]);
+
+  const stopSharing = useCallback(async () => {
+    if (!session) return;
+    closing.current = true;
+    try {
+      await stopShare(session.id);
+      forgetOwnerKey(session.id);
+      leave();
+    } finally {
+      closing.current = false;
+    }
+  }, [session, leave]);
 
   const cancelJoin = useCallback(() => {
     setPendingJoin(null);
@@ -222,6 +309,13 @@ export function useShared(
   }, []);
 
   return {
+    access,
+    owner,
+    readOnly,
+    ended,
+    setAccess,
+    newLink,
+    stopSharing,
     setPresence,
     cancelJoin,
     enabled,

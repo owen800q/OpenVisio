@@ -346,3 +346,11 @@ footer { display: flex; align-items: stretch; background: var(--bar2); border-to
 .avatars button.following .av { box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--ink); }
 .follow-banner { position: absolute; top: 8px; left: 50%; transform: translateX(-50%); z-index: 5; color: #fff; border-radius: 14px; padding: 4px 6px 4px 12px; font-size: 12px; font-weight: 600; display: flex; gap: 10px; align-items: center; box-shadow: 0 3px 10px rgba(0, 0, 0, 0.18); }
 .follow-banner button { border: 0; background: rgba(255, 255, 255, 0.25); color: #fff; border-radius: 10px; padding: 2px 10px; font-size: 12px; }
+.share-banner { position: absolute; top: 8px; left: 50%; transform: translateX(-50%); z-index: 6; display: flex; gap: 10px; align-items: center; background: #fff8e1; border: 1px solid #e8c45a; color: #5a4500; border-radius: 4px; padding: 6px 8px 6px 14px; font-size: 13px; box-shadow: 0 3px 10px rgba(0, 0, 0, 0.12); max-width: 92%; }
+.share-banner .btn { height: 26px; border: 1px solid #e8c45a; }
+.seg { display: inline-flex; border: 1px solid var(--line); border-radius: 3px; overflow: hidden; }
+.seg button { border: 0; background: #fff; padding: 5px 16px; font-size: 13px; }
+.seg button.on { background: var(--primary); color: #fff; }
+.seg button:disabled { opacity: 1; cursor: default; }
+.danger { color: #c4302b !important; background: none !important; }
+.dfoot .left { margin-right: auto; }
