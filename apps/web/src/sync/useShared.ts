@@ -6,7 +6,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { Diagram } from "@openvisio/core";
 import type { Editor } from "../store.js";
 import { saveIdentity, saveOwnerKey, type Identity } from "./identity.js";
-import { createShare, fetchShareEnabled, fetchShareInfo, LOCAL, SharedSession, type Peer, type ShareInfo, type ShareStatus } from "./session.js";
+import { createShare, fetchShareEnabled, fetchShareInfo, LOCAL, SharedSession, type Peer, type PeerState, type ShareInfo, type ShareStatus } from "./session.js";
 import { encodeDiagram, readDiagram, readName, writeDiagram, writeName } from "./ydiagram.js";
 
 export interface Shared {
@@ -29,6 +29,8 @@ export interface Shared {
   leave(): void;
   /** Do not join the linked drawing; open the one kept in this browser instead. */
   cancelJoin(): void;
+  /** Tell the others where this person's pointer, selection and view are. */
+  setPresence(state: PeerState): void;
 }
 
 /** The `?d=` id in the address, read once at start-up. */
@@ -177,10 +179,9 @@ export function useShared(
     if (session?.synced && options.fileName) writeName(session.doc, options.fileName, LOCAL);
   }, [options.fileName, session, loading]);
 
-  // Others see which page this person is on.
-  useEffect(() => {
-    session?.setPage(editor.page.id);
-  }, [editor.page.id, session, loading]);
+  const setPresence = useCallback((state: PeerState) => {
+    sessionRef.current?.setPresence(editorRef.current.page.id, state);
+  }, []);
 
   const start = useCallback(
     async (identity: Identity) => {
@@ -221,6 +222,7 @@ export function useShared(
   }, []);
 
   return {
+    setPresence,
     cancelJoin,
     enabled,
     id: session?.id ?? null,

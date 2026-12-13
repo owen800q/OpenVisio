@@ -331,6 +331,8 @@ export interface CanvasProps {
   onPointerAt(point: Point | null): void;
   /** Comment mode: the page was clicked here, on this node if any. */
   onCommentAt(point: Point, node: string | undefined): void;
+  /** The text being typed into a shape, as it is typed; null when typing ends. */
+  onTyping?(text: string | null): void;
 }
 
 function snap(value: number, off: boolean): number {
@@ -346,7 +348,7 @@ function topNodeAt(page: DiagramPage, point: Point, except?: string): DiagramNod
 }
 
 export function Canvas(props: CanvasProps) {
-  const { editor, tool, setTool, view, setView, showGrid, edgeDefaults, editing, setEditing, onDropShape, onPointerAt, onCommentAt } = props;
+  const { editor, tool, setTool, view, setView, showGrid, edgeDefaults, editing, setEditing, onDropShape, onPointerAt, onCommentAt, onTyping } = props;
   const { page, selection } = editor;
   const svgRef = useRef<SVGSVGElement>(null);
   const drag = useRef<Drag | null>(null);
@@ -759,12 +761,39 @@ export function Canvas(props: CanvasProps) {
           </g>
         </g>
       </svg>
-      {editing && <TextEditor key={editing} id={editing} editor={editor} view={view} routes={routes} close={() => setEditing(null)} />}
+      {editing && (
+        <TextEditor
+          key={editing}
+          id={editing}
+          editor={editor}
+          view={view}
+          routes={routes}
+          onTyping={onTyping}
+          close={() => {
+            onTyping?.(null);
+            setEditing(null);
+          }}
+        />
+      )}
     </>
   );
 }
 
-function TextEditor({ id, editor, view, routes, close }: { id: string; editor: Editor; view: View; routes: Map<string, Point[]>; close: () => void }) {
+function TextEditor({
+  id,
+  editor,
+  view,
+  routes,
+  onTyping,
+  close,
+}: {
+  id: string;
+  editor: Editor;
+  view: View;
+  routes: Map<string, Point[]>;
+  onTyping?: (text: string | null) => void;
+  close: () => void;
+}) {
   const node = editor.page.nodes.find((n) => n.id === id);
   const edge = editor.page.edges.find((e) => e.id === id);
   const [value, setValue] = useState(node?.text ?? edge?.text ?? "");
@@ -817,7 +846,10 @@ function TextEditor({ id, editor, view, routes, close }: { id: string; editor: E
       style={{ ...box, fontSize: fontSize * view.zoom, textAlign: node?.style.align ?? "center", fontWeight: node?.style.bold ? 700 : 400 }}
       value={value}
       placeholder="Type text"
-      onChange={(e) => setValue(e.target.value)}
+      onChange={(e) => {
+        setValue(e.target.value);
+        onTyping?.(e.target.value);
+      }}
       onBlur={() => commit(value)}
       onKeyDown={(e) => {
         e.stopPropagation();
