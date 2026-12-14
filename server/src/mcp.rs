@@ -251,6 +251,8 @@ fn tool_error(id: &Value, message: &str) -> Response {
     )
 }
 
+const PROTOCOLS: [&str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"];
+
 pub async fn rpc(State(state): State<Arc<AppState>>, request: Request<Body>) -> Response {
     let Some(bridge) = &state.mcp else {
         return Status::NOT_FOUND.into_response();
@@ -258,6 +260,11 @@ pub async fn rpc(State(state): State<Arc<AppState>>, request: Request<Body>) -> 
     let headers = request.headers();
     if headers.contains_key(header::ORIGIN) && !same_origin(headers) {
         return Status::FORBIDDEN.into_response();
+    }
+    if let Some(version) = headers.get("mcp-protocol-version") {
+        if !version.to_str().is_ok_and(|v| PROTOCOLS.contains(&v)) {
+            return Status::BAD_REQUEST.into_response();
+        }
     }
     let client = bearer(headers).and_then(|t| bridge.clients.lock().unwrap().get(t).cloned());
     let Some(client) = client else {
@@ -290,10 +297,10 @@ pub async fn rpc(State(state): State<Arc<AppState>>, request: Request<Body>) -> 
     }
     match method {
         "initialize" => {
-            let version = match params["protocolVersion"].as_str() {
-                Some(v @ ("2025-03-26" | "2025-06-18" | "2025-11-25")) => v,
-                _ => "2025-11-25",
-            };
+            let version = params["protocolVersion"]
+                .as_str()
+                .filter(|v| PROTOCOLS.contains(v))
+                .unwrap_or(PROTOCOLS[0]);
             answer(
                 id,
                 json!({"protocolVersion":version,"capabilities":{"tools":{}},"serverInfo":{"name":"openvisio","version":env!("CARGO_PKG_VERSION")}}),
@@ -411,6 +418,100 @@ fn snapshot(root: &std::path::Path, id: &str, bytes: &[u8]) -> std::io::Result<S
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn authenticated_protocol_and_read_only_calls() {
+        let bridge = Bridge::new(None);
+        let (queue, mut calls) = mpsc::channel(1);
+        bridge
+            .clients
+            .lock()
+            .unwrap()
+            .insert("paired".into(), Client { queue, edit: false });
+        let state = Arc::new(AppState {
+            mcp: Some(bridge),
+            relay: None,
+            model: None,
+            shares: None,
+        });
+        let call = |token: &str, version: &str, method: &str, params: Value| {
+            let payload = json!({"jsonrpc":"2.0","id":42,"method":method,"params":params});
+            let req = Request::builder()
+                .method("POST")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("mcp-protocol-version", version)
+                .body(Body::from(payload.to_string()))
+                .unwrap();
+            rpc(State(state.clone()), req)
+        };
+        async fn body(response: Response) -> Value {
+            let data = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+            serde_json::from_slice(&data).unwrap()
+        }
+        assert_eq!(
+            call("other", PROTOCOLS[0], "tools/list", json!({}))
+                .await
+                .status(),
+            Status::UNAUTHORIZED
+        );
+        assert_eq!(
+            call("paired", "unsupported", "tools/list", json!({}))
+                .await
+                .status(),
+            Status::BAD_REQUEST
+        );
+        for offered in [PROTOCOLS[1], "future"] {
+            let response = body(
+                call(
+                    "paired",
+                    PROTOCOLS[0],
+                    "initialize",
+                    json!({"protocolVersion":offered}),
+                )
+                .await,
+            )
+            .await;
+            let expected = if offered == "future" {
+                PROTOCOLS[0]
+            } else {
+                offered
+            };
+            assert_eq!(response["result"]["protocolVersion"], expected);
+        }
+        let response = body(
+            call(
+                "paired",
+                PROTOCOLS[0],
+                "tools/call",
+                json!({"name":"apply_operations"}),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(response["error"]["code"], -32602);
+        assert!(calls.try_recv().is_err());
+        let read = call(
+            "paired",
+            PROTOCOLS[0],
+            "tools/call",
+            json!({"name":"get_diagram"}),
+        );
+        let browser = async {
+            let call = calls.recv().await.unwrap();
+            assert_eq!(call.payload["name"], "get_diagram");
+            call.reply
+                .send(json!({"result":{"page":"example"}}))
+                .unwrap();
+        };
+        let (response, ()) = tokio::join!(read, browser);
+        let reply = body(response).await;
+        assert_eq!(reply["id"], 42);
+        assert_eq!(
+            reply["result"]["content"][0]["text"],
+            r#"{"page":"example"}"#
+        );
+    }
+
     #[test]
     fn restricted_tools() {
         let read = tools(false);
