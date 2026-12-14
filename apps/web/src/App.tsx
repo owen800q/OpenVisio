@@ -129,7 +129,7 @@ export function App() {
   const [commentDraft, setCommentDraft] = useState<CommentDraft | null>(null);
   const [activeComment, setActiveComment] = useState<string | null>(null);
   const [aiDraft, setAiDraft] = useState<{ text: string; n: number } | null>(null);
-  const ai = useAi(editor, aiSettings);
+  const ai = useAi(editor, aiSettings, shared.readOnly || viewer !== null);
   const aiReady = isConfigured(aiSettings);
   const comments = page.comments ?? [];
   const openComments = comments.filter((c) => !c.resolved).length;

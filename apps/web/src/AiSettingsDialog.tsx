@@ -113,7 +113,7 @@ export function AiSettingsDialog({ settings, server, onSave, onClose }: AiSettin
           </label>
           <label className="chk">
             <input type="checkbox" checked={draft.autoRepair} onChange={(e) => set({ autoRepair: e.target.checked })} />
-            When some proposed changes cannot be used, ask the agent once to correct them (one more request then)
+            Ask the agent to repair invalid edits and layout problems before applying (up to two extra requests)
           </label>
           <label className="chk">
             <input type="checkbox" checked={draft.selfCheck} onChange={(e) => set({ selfCheck: e.target.checked })} />

@@ -1,6 +1,8 @@
 /** The conversation with the AI agent and the changes it proposes. */
 import { useCallback, useRef, useState } from "react";
-import { applyOperations, describePage, parseAiReply, repairRequest, reviewRequest, systemPrompt, type AiChange, type AiOperation, type AiReply, type DiagramPage, type ShapeLookup } from "@openvisio/core";
+import { flushSync } from "react-dom";
+import { addressedComments, approvedPage, betterRepair, needsReview, simulate, type Preview } from "./aiPreview.js";
+import { describePage, parseAiReply, repairRequest, reviewRequest, systemPrompt, type AiChange, type AiOperation, type AiReply, type DiagramPage, type ShapeLookup } from "@openvisio/core";
 import { AiError, chat, type AiSettings, type ChatMessage } from "./ai.js";
 import { AI_CATALOGUE, findAiShape } from "./shapes.js";
 import type { Editor } from "./store.js";
@@ -10,6 +12,8 @@ export interface Proposal {
   operations: AiOperation[];
   changes: AiChange[];
   skipped: string[];
+  warnings: string[];
+  preview?: Preview;
   state: "pending" | "applied" | "discarded";
   /** Review comments this proposal answers; they are resolved when it is applied. */
   commentIds: string[];
@@ -22,6 +26,7 @@ export interface Proposal {
 }
 
 export interface AiMessage {
+  pageId?: string;
   id: number;
   role: "user" | "assistant" | "error";
   text: string;
@@ -75,7 +80,7 @@ function historyText(m: AiMessage): string {
   const outcome = !p
     ? ""
     : p.state === "applied"
-      ? " [Applied to the page.]"
+      ? p.skipped.length ? " [Applied only the available changes. Some edits were skipped.]" : " [Applied to the page.]"
       : p.state === "pending"
         ? " [Not applied yet: the person has not pressed Apply.]"
         : p.changes.length === 0
@@ -127,27 +132,30 @@ const JSON_NUDGE =
 /** The most tokens asked for when a first answer was cut off. */
 const RETRY_TOKENS = 32768;
 
-export function useAi(editor: Editor, settings: AiSettings) {
+export function useAi(editor: Editor, settings: AiSettings, readOnly = false) {
   const [messages, setMessages] = useState<AiMessage[]>([]);
   const [busy, setBusy] = useState(false);
   const abort = useRef<AbortController | null>(null);
   const counter = useRef(0);
-  const latest = useRef({ editor, settings, messages });
-  latest.current = { editor, settings, messages };
+  const latest = useRef({ editor, settings, messages, readOnly });
+  latest.current = { editor, settings, messages, readOnly };
 
-  /** Apply a proposal to its page; returns the page before and after, or nothing if the page is gone. */
-  const applyProposal = useCallback((proposal: Proposal): { before: DiagramPage; after: DiagramPage; changes: AiChange[]; skipped: string[] } | undefined => {
-    const resolved = new Set(proposal.commentIds);
-    const before = latest.current.editor.diagram.pages.find((p) => p.id === proposal.pageId);
-    if (!before) return undefined;
-    const result = applyOperations(before, proposal.operations, lookupShape);
-    let after = result.page;
-    if (resolved.size > 0 && after.comments) {
-      after = { ...after, comments: after.comments.map((c) => (resolved.has(c.id) ? { ...c, resolved: true, reply: "Applied by the AI agent" } : c)) };
-    }
-    if (after !== before) latest.current.editor.changeDiagram((diagram) => ({ ...diagram, pages: diagram.pages.map((p) => (p.id === proposal.pageId ? after : p)) }));
-    latest.current.editor.select([]);
-    return { before, after, changes: result.changes, skipped: result.skipped };
+  /** Commit only the exact simulation the user reviewed. Check again in the
+   * state updater in case a collaboration update was already queued. */
+  const applyProposal = useCallback((proposal: Proposal) => {
+    const { editor: ed, readOnly } = latest.current;
+    const preview = proposal.preview;
+    if (readOnly || !preview) return;
+    const before = ed.diagram.pages.find((p) => p.id === proposal.pageId);
+    const after = approvedPage(before, preview, proposal.commentIds);
+    if (!before || !after) return;
+    flushSync(() => ed.changeDiagram((diagram) => {
+      if (!diagram.pages.includes(before)) return diagram;
+      return { ...diagram, pages: diagram.pages.map((p) => p === before ? after : p) };
+    }));
+    if (!latest.current.editor.diagram.pages.includes(after)) return;
+    if (ed.page === before) ed.select([]);
+    return { before, after, changes: preview.changes, skipped: preview.skipped };
   }, []);
 
   const [checking, setChecking] = useState(false);
@@ -183,13 +191,13 @@ export function useAi(editor: Editor, settings: AiSettings) {
       }
       const { reply, cutOff } = answer;
       const current = latest.current.editor.diagram.pages.find((p) => p.id === result.after.id);
-      if (!current) return;
-      const preview = applyOperations(current, reply.operations, lookupShape);
+      if (current !== result.after || controller.signal.aborted) return;
+      const preview = simulate(current, reply, lookupShape);
       const verdict = reply.reply.trim() || (preview.changes.length > 0 ? "The result can be improved." : "Looks good.");
-      const message: Omit<AiMessage, "id"> = { role: "assistant", text: `Self-check: ${verdict}`, reply: reply.reply, check: true };
+      const message: Omit<AiMessage, "id"> = { role: "assistant", pageId: current.id, text: `Self-check: ${verdict}`, reply: reply.reply, check: true };
       if (preview.changes.length > 0) {
         message.text += cutOff ? "\n\nThe check was cut off, so only part of the fix is shown." : "\n\nApply the fix below if you agree.";
-        message.proposal = { operations: reply.operations, changes: preview.changes, skipped: preview.skipped, state: "pending", commentIds: [], pageId: current.id, request, followUp: true };
+        message.proposal = { operations: preview.changedOperations, changes: preview.changes, skipped: preview.skipped, warnings: [...preview.layout, ...preview.risks], preview, state: "pending", commentIds: [], pageId: current.id, request, followUp: true };
       }
       push(message);
     } catch (e) {
@@ -205,7 +213,7 @@ export function useAi(editor: Editor, settings: AiSettings) {
   checkRef.current = check;
 
   const setProposalState = useCallback((id: number, state: Proposal["state"]) => {
-    setMessages((list) => list.map((m) => (m.id === id && m.proposal ? { ...m, proposal: { ...m.proposal, state } } : m)));
+    setMessages((list) => list.map((m) => (m.id === id && m.proposal ? { ...m, proposal: { ...m.proposal, state, preview: undefined } } : m)));
   }, []);
 
   const apply = useCallback(
@@ -213,8 +221,13 @@ export function useAi(editor: Editor, settings: AiSettings) {
       const message = latest.current.messages.find((m) => m.id === id);
       if (!message?.proposal || message.proposal.state !== "pending") return;
       const result = applyProposal(message.proposal);
+      if (!result) {
+        setProposalState(id, "discarded");
+        setMessages((list) => [...list, { role: "error", id: ++counter.current, text: "The page changed or is unavailable. Nothing was applied. Ask again for an updated preview." }]);
+        return;
+      }
       setProposalState(id, "applied");
-      if (result && !message.proposal.followUp) void checkRef.current(message.proposal.request, result);
+      if (!message.proposal.followUp) void checkRef.current(message.proposal.request, result);
     },
     [applyProposal, setProposalState],
   );
@@ -230,10 +243,11 @@ export function useAi(editor: Editor, settings: AiSettings) {
       const push = (message: Omit<AiMessage, "id">) => setMessages((list) => [...list, { ...message, id: ++counter.current }]);
       const shown: Omit<AiMessage, "id"> = options.shown ? { role: "user", text: options.shown, prompt: request } : { role: "user", text: text.trim() || request };
       if (images.length > 0) shown.images = images;
+      shown.pageId = ed.page.id;
       push(shown);
 
       const history: ChatMessage[] = earlier
-        .filter((m) => m.role !== "error" && (m.text.trim() !== "" || (m.images?.length ?? 0) > 0))
+        .filter((m) => m.pageId === ed.page.id && m.role !== "error" && (m.text.trim() !== "" || (m.images?.length ?? 0) > 0))
         .slice(-HISTORY)
         .map((m) => ({ role: m.role === "user" ? "user" : "assistant", content: historyText(m) }));
       const selected = ed.selection.length > 0 ? `\nSelected ids: ${ed.selection.join(", ")}` : "";
@@ -251,36 +265,43 @@ export function useAi(editor: Editor, settings: AiSettings) {
           },
         ];
         const pageId = ed.page.id;
-        const wantsChanges = !/Do not change anything/.test(request);
-        let { reply, cutOff, limit } = await ask(s, conversation, controller.signal, wantsChanges);
-        // Work out the changes against the page as it is now.
-        const pageNow = () => {
-          const page = latest.current.editor.diagram.pages.find((p) => p.id === pageId);
-          if (!page) throw new AiError("The page this request was about is gone, so the answer was not used.");
-          return page;
+        const wantsChanges = !/do not change anything/i.test(request);
+        const { reply: initial, cutOff, limit } = await ask(s, conversation, controller.signal, wantsChanges);
+        // The built-in Review and Explain actions cannot mutate the drawing,
+        // even if an endpoint ignores the instruction to return no operations.
+        let reply = wantsChanges ? initial : { ...initial, operations: [], rejected: [] };
+        const ensureCurrent = () => {
+          if (controller.signal.aborted) throw new AiError("Stopped.");
+          if (!latest.current.editor.diagram.pages.includes(ed.page))
+            throw new AiError("The page changed while the agent was working. Nothing was applied. Ask again to use the latest page.");
         };
-        let preview = applyOperations(pageNow(), reply.operations, lookupShape);
-        const problems = (r: AiReply, p: typeof preview) => [...(r.rejected ?? []), ...p.skipped];
-        let repaired = 0;
-        const first = problems(reply, preview);
-        if (s.autoRepair !== false && first.length > 0 && !cutOff && !reply.prose && wantsChanges) {
-          // Tell the model exactly what could not be used, once, and take its corrected answer if it is better.
+        ensureCurrent();
+        let preview = simulate(ed.page, reply, lookupShape, ed.selection);
+        let repaired = false;
+        // Two additional calls at most. Keep the original preview on a
+        // refusal, truncation, dropped edit, or failure to improve.
+        for (let attempt = 0; attempt < 2 && s.autoRepair !== false && wantsChanges && !cutOff && !reply.prose; attempt++) {
+          const problems = [...preview.skipped, ...preview.layout];
+          if (!problems.length) break;
           try {
             const answered = JSON.stringify({ reply: reply.reply, operations: reply.operations });
-            const again = await ask(s, [...conversation, { role: "assistant", content: answered }, { role: "user", content: repairRequest(first) }], controller.signal, true);
-            const next = applyOperations(pageNow(), again.reply.operations, lookupShape);
-            if (!again.reply.prose && !again.cutOff && next.changes.length > 0 && problems(again.reply, next).length < first.length) {
-              repaired = first.length - problems(again.reply, next).length;
-              ({ reply, cutOff, limit } = again);
-              preview = next;
-            }
+            const answer = await chat(s, [...conversation, { role: "assistant", content: answered }, { role: "user", content: repairRequest(problems) }], controller.signal, limit);
+            const correction = parseAiReply(answer.text);
+            if (answer.truncated || correction.partial || correction.prose) break;
+            const next = simulate(ed.page, correction, lookupShape, ed.selection);
+            if (!betterRepair(preview, next)) break;
+            repaired = true;
+            reply = correction;
+            preview = next;
           } catch (e) {
             if (controller.signal.aborted) throw e;
-            // The first answer still stands.
+            break;
           }
+          ensureCurrent();
         }
+        ensureCurrent();
         let text = reply.reply || (preview.changes.length > 0 ? "Here is what I suggest." : "(The answer was empty.)");
-        if (repaired > 0) text += `\n\n(The agent's first answer had ${repaired === 1 ? "a change" : `${repaired} changes`} that could not be used; it corrected ${repaired === 1 ? "it" : "them"}.)`;
+        if (repaired) text += "\n\nThe agent corrected problems found in the preview.";
         if (reply.prose && wantsChanges) text += "\n\nNothing on the page was changed: the agent answered in words only, without a list of changes. Try asking again, more specifically.";
         if (cutOff) {
           const where = limit > 0 ? ` at the ${limit.toLocaleString()} token limit` : " by the endpoint";
@@ -289,20 +310,27 @@ export function useAi(editor: Editor, settings: AiSettings) {
               ? `\n\nThe answer was cut off${where}, so these are only the changes it finished. Check them before you apply them, or ask for less at a time. You can raise Max tokens in AI settings.`
               : `\n\nThe answer was cut off${where} before any change was complete. Ask for less at a time, or raise Max tokens in AI settings.`;
         }
-        const message: Omit<AiMessage, "id"> = { role: "assistant", text, reply: reply.reply };
-        const notUsed = problems(reply, preview);
+        const message: Omit<AiMessage, "id"> = { role: "assistant", pageId, text, reply: reply.reply };
+        const notUsed = preview.skipped;
         if (preview.changes.length > 0 || notUsed.length > 0) {
           const proposal: Proposal = {
-            operations: reply.operations,
+            operations: preview.changedOperations,
             changes: preview.changes,
             skipped: notUsed,
-            // An incomplete answer always waits for Apply.
-            state: preview.changes.length === 0 ? "discarded" : s.askFirst || cutOff ? "pending" : "applied",
-            commentIds: options.commentIds ?? [],
+            warnings: [...preview.layout, ...preview.risks],
+            preview: preview.changes.length ? preview : undefined,
+            state: preview.changes.length === 0 ? "discarded" : s.askFirst || needsReview(preview, cutOff) || repaired ? "pending" : "applied",
+            commentIds: cutOff || notUsed.length ? [] : addressedComments(ed.page, options.commentIds ?? [], reply),
             pageId,
             request,
           };
-          if (proposal.state === "applied") applied = applyProposal(proposal);
+          if (options.commentIds?.length && proposal.commentIds.length < options.commentIds.length)
+            message.text += "\n\nUnconfirmed review comments will stay open for you to verify.";
+          if (proposal.state === "applied") {
+            applied = applyProposal(proposal);
+            proposal.preview = undefined;
+            if (!applied) throw new AiError("The page changed or is unavailable. Nothing was applied.");
+          }
           message.proposal = proposal;
         }
         push(message);

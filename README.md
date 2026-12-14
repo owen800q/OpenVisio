@@ -99,7 +99,11 @@ The owner is recognised by a key kept in the browser that shared the drawing, so
 
 Open **✦ AI agent**, then the settings, and enter a base URL, a model and, if the service needs one, an API key. Each person's settings and key are kept in their own browser and are not part of saved drawings.
 
-With every request the agent receives the current page: shapes, their text and positions, and connectors. It answers with a list of changes, which OpenVisio checks and shows as a proposal. Nothing changes until you press **Apply all**, and Undo takes it back. Comments marked as internal notes are never included.
+With every request the agent receives the current page: shapes, their text and positions, and connectors. It answers with a list of changes, which OpenVisio checks and shows as a proposal. By default, changes wait for **Apply all**. Undo takes them back in one step. Comments marked as internal notes are never included.
+
+Try “Insert a firewall on the Backup link” or “Move the branch starting at Pack 120 pixels to the right.” Inserting a step requires an existing connector. When several connect the same shapes, select the connector or name its label. Moving a branch follows outgoing connectors and stops at joins with inputs from outside that branch.
+
+Before applying, the editor simulates the changes and checks for new layout problems such as overlaps, crossing connectors and overflowing plain text. These checks are approximate. With automatic correction enabled, the editor can ask for up to two corrections. Repairs, partial answers, deletions and warnings always wait for review, even with automatic application enabled. If the page changes while you wait, ask again for a fresh preview. For review comments, only pins explicitly confirmed by the agent in a complete answer are resolved.
 
 **When the endpoint refuses browsers.** Many cloud APIs do not accept calls made straight from a web page (CORS). For those, the server can relay the requests:
 
