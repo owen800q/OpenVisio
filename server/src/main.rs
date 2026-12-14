@@ -64,6 +64,11 @@ struct Args {
     #[arg(long, env = "OPENVISIO_AI_MODEL")]
     ai_model: Option<String>,
 
+    /// PEM file with extra certificate authorities the AI relay trusts, for an
+    /// API whose certificate comes from a private (intranet) CA.
+    #[arg(long, env = "OPENVISIO_AI_CA_FILE")]
+    ai_ca_file: Option<PathBuf>,
+
     /// Folder for shared drawings. Default: "openvisio-data" next to this program.
     #[arg(long, env = "OPENVISIO_DATA_DIR")]
     data_dir: Option<PathBuf>,
@@ -224,11 +229,31 @@ fn build_relay(args: &Args) -> Option<Relay> {
         eprintln!("--ai-url must start with http:// or https://");
         std::process::exit(1);
     }
-    let client = reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(300))
         // A redirect could send the request, and the key, somewhere else.
-        .redirect(reqwest::redirect::Policy::none())
-        .build();
+        .redirect(reqwest::redirect::Policy::none());
+    if let Some(path) = &args.ai_ca_file {
+        let certificates = std::fs::read(path)
+            .map_err(|error| error.to_string())
+            .and_then(|pem| reqwest::Certificate::from_pem_bundle(&pem).map_err(|error| error.to_string()));
+        match certificates {
+            Ok(certificates) if !certificates.is_empty() => {
+                for certificate in certificates {
+                    builder = builder.add_root_certificate(certificate);
+                }
+            }
+            Ok(_) => {
+                eprintln!("--ai-ca-file {} contains no certificates", path.display());
+                std::process::exit(1);
+            }
+            Err(error) => {
+                eprintln!("Cannot read --ai-ca-file {}: {error}", path.display());
+                std::process::exit(1);
+            }
+        }
+    }
+    let client = builder.build();
     let client = match client {
         Ok(client) => client,
         Err(error) => {
