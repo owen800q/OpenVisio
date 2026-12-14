@@ -386,3 +386,14 @@ footer { display: flex; align-items: stretch; background: var(--bar2); border-to
 .compare-switch { background: var(--panel); padding: 3px; display: flex; border-radius: 5px; }
 .compare-switch button { border: 0; border-radius: 4px; padding: 4px 10px; background: transparent; font-size: 13px; }
 .compare-switch button[aria-pressed=true] { color: #5035ac; background: white; box-shadow: 0 1px 3px #24344d26; font-weight: 600; }
+
+.mcp-dialog { border: 0; color: var(--ink); max-height: 92dvh; }
+.mcp-dialog::backdrop { background: #14213b66; }
+.mcp-dialog h3 { justify-content: space-between; }
+.mcp-dialog .f { display: block; width: 100%; margin: 6px 0 12px; padding: 6px; }
+.mcp-dialog textarea.f { font: 12px/1.5 var(--mono); height: 112px; resize: vertical; }
+.mcp-dialog code, .mcp-file { font: 12px/1.5 var(--mono); overflow-wrap: anywhere; }
+.mcp-file { background: var(--panel); border-radius: 4px; padding: 8px; }
+.mcp-warning { color: #8b4600; }
+.mcp-actions { display: flex; justify-content: flex-end; gap: 8px; margin: 16px 0 8px; flex-wrap: wrap; }
+.mcp-status { color: #166643; }

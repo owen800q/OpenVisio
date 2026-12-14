@@ -19,6 +19,7 @@ import {
   type VisioDocument,
 } from "@openvisio/core";
 import { Canvas, GRID, MAX_ZOOM, MIN_ZOOM, type EdgeDefaults, type Tool, type View } from "./Canvas.js";
+import { ClaudeCode } from "./mcp/ClaudeCode.js";
 import { AiPanel, QUICK_PROMPTS } from "./AiPanel.js";
 import { AiSettingsDialog } from "./AiSettingsDialog.js";
 import { CommentLayer, CommentsPanel, type CommentDraft } from "./Comments.js";
@@ -79,6 +80,7 @@ export function App() {
   const [initialShareId] = useState(sharedIdFromUrl);
   /** False while a shared-drawing link is being opened, so the local drawing is not overwritten. */
   const [localMode, setLocalMode] = useState(initialShareId === null);
+  const [mcpOpen, setMcpOpen] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
   const restoreLocalRef = useRef<() => void>(() => {});
   const shared = useShared(editor, {
@@ -787,6 +789,7 @@ export function App() {
     {
       label: "AI",
       items: [
+        { label: "Connect to Claude Code…", disabled: editorOff || loadingShared, onSelect: () => setMcpOpen(true) },
         { label: "Open the AI agent", disabled: editorOff, onSelect: () => setRightTab("ai") },
         { label: "Add comments", disabled: editorOff, onSelect: startCommenting },
         { label: showPins ? "Hide comment pins" : "Show comment pins", disabled: editorOff, onSelect: () => setShowPins((s) => !s) },
@@ -830,6 +833,9 @@ export function App() {
           OpenVisio
         </div>
         <MenuBar menus={menus} />
+        {!editorOff && !loadingShared && <ClaudeCode key={editor.documentVersion + ":" + (shared.id ?? "")}
+          editor={editor} fileName={fileName} open={mcpOpen} show={setMcpOpen} busy={editing !== null || pointerDown}
+          notice={setNotice} />}
         <div className="title">
           {viewer ? (
             <b className="viewer-name">{viewer.name}</b>
@@ -1198,7 +1204,7 @@ export function App() {
               <img src="./favicon.svg" width={28} height={28} alt="" /> OpenVisio {__APP_VERSION__}
             </h3>
             <p>Draw diagrams in the browser and save them as Microsoft Visio .vsdx files.</p>
-            <p>Your drawing and your own shapes are kept in this browser only. Nothing is uploaded, except a drawing you share and what you send to the AI endpoint you set up yourself.</p>
+            <p>Drawings stay in this browser unless you share them, use an AI endpoint, pair a drawing with Claude Code or enable workspace backups.</p>
             <p className="muted">Open source under the MIT License. Not affiliated with Microsoft.</p>
             <div className="dfoot">
               <button type="button" className="btn primary" onClick={() => setAboutOpen(false)}>Close</button>

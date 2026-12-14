@@ -1578,6 +1578,10 @@ function checkRoutes(page: DiagramPage, boxes: Map<string, Box>, issues: Map<str
   }
 }
 
+export function diagramIssues(page: DiagramPage): string[] {
+  return [...findIssues(page).values()].slice(0, 40);
+}
+
 function findIssues(page: DiagramPage): Map<string, string> {
   const issues = new Map<string, string>();
   const shapes = page.nodes.filter((n) => n.type !== "text");
