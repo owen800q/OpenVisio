@@ -19,11 +19,13 @@ export function CommentLayer(props: {
   showPins: boolean;
   active: string | null;
   draft: CommentDraft | null;
+  /** False hides everything about sending comments to the AI. */
+  ai?: boolean;
   onPick(id: string): void;
   onAdd(text: string, kind: DiagramComment["kind"]): void;
   onCancel(): void;
 }) {
-  const { page, view, showPins, active, draft, onPick, onAdd, onCancel } = props;
+  const { page, view, showPins, active, draft, ai = true, onPick, onAdd, onCancel } = props;
   const screen = ([x, y]: Point): Point => [x * view.zoom + view.x, y * view.zoom + view.y];
   return (
     <div className="pins">
@@ -44,14 +46,14 @@ export function CommentLayer(props: {
             </button>
           );
         })}
-      {draft && <DraftBox key={`${draft.point[0]},${draft.point[1]}`} at={screen(draft.point)} target={draft.target ? page.nodes.find((n) => n.id === draft.target) : undefined} onAdd={onAdd} onCancel={onCancel} />}
+      {draft && <DraftBox key={`${draft.point[0]},${draft.point[1]}`} at={screen(draft.point)} target={draft.target ? page.nodes.find((n) => n.id === draft.target) : undefined} ai={ai} onAdd={onAdd} onCancel={onCancel} />}
     </div>
   );
 }
 
-function DraftBox({ at, target, onAdd, onCancel }: { at: Point; target: { name: string; text: string } | undefined; onAdd(text: string, kind: DiagramComment["kind"]): void; onCancel(): void }) {
+function DraftBox({ at, target, ai, onAdd, onCancel }: { at: Point; target: { name: string; text: string } | undefined; ai: boolean; onAdd(text: string, kind: DiagramComment["kind"]): void; onCancel(): void }) {
   const [text, setText] = useState("");
-  const [kind, setKind] = useState<DiagramComment["kind"]>("ai");
+  const [kind, setKind] = useState<DiagramComment["kind"]>(ai ? "ai" : "note");
   const ref = useRef<HTMLTextAreaElement>(null);
   const boxRef = useRef<HTMLDivElement>(null);
   const [shift, setShift] = useState<Point>([0, 0]);
@@ -92,10 +94,10 @@ function DraftBox({ at, target, onAdd, onCancel }: { at: Point; target: { name: 
           }}
         />
         <div className="ft">
-          <div className="tg">
+          {ai && <div className="tg">
             <button type="button" className={kind === "ai" ? "on ai" : undefined} onClick={() => setKind("ai")}>✦ For AI</button>
             <button type="button" className={kind === "note" ? "on note" : undefined} onClick={() => setKind("note")}>Internal note</button>
-          </div>
+          </div>}
           <span className="kbd" style={{ marginLeft: "auto" }}>Ctrl+↵</span>
           <button type="button" className="btn primary" disabled={!text.trim()} onClick={add}>
             Add
@@ -120,6 +122,8 @@ type Filter = "open" | "ai" | "notes" | "resolved";
 export interface CommentsPanelProps {
   comments: DiagramComment[];
   active: string | null;
+  /** False hides everything about sending comments to the AI. */
+  ai?: boolean;
   aiReady: boolean;
   aiBusy: boolean;
   onPick(id: string): void;
@@ -129,7 +133,7 @@ export interface CommentsPanelProps {
   onStartCommenting(): void;
 }
 
-export function CommentsPanel({ comments, active, aiReady, aiBusy, onPick, onChange, onSend, onStartCommenting }: CommentsPanelProps) {
+export function CommentsPanel({ comments, active, ai = true, aiReady, aiBusy, onPick, onChange, onSend, onStartCommenting }: CommentsPanelProps) {
   const [filter, setFilter] = useState<Filter>("open");
   // Comments for the AI are ticked until the person unticks them.
   const [unticked, setUnticked] = useState<ReadonlySet<string>>(new Set());
@@ -142,21 +146,22 @@ export function CommentsPanel({ comments, active, aiReady, aiBusy, onPick, onCha
     }),
     [comments],
   );
-  const shown = comments.filter((c) => (filter === "resolved" ? c.resolved : !c.resolved && (filter === "open" || (filter === "ai" ? c.kind === "ai" : c.kind === "note"))));
+  const shown = comments.filter((c) => (current === "resolved" ? c.resolved : !c.resolved && (current === "open" || (current === "ai" ? c.kind === "ai" : c.kind === "note"))));
   const selected = comments.filter((c) => c.kind === "ai" && !c.resolved && !unticked.has(c.id));
   const patch = (id: string, change: Partial<DiagramComment>) => onChange((list) => list.map((c) => (c.id === id ? { ...c, ...change } : c)));
   const filters: [Filter, string][] = [
     ["open", `Open · ${counts.open}`],
-    ["ai", `For AI · ${counts.ai}`],
+    ...(ai ? ([["ai", `For AI · ${counts.ai}`]] as [Filter, string][]) : []),
     ["notes", `Notes · ${counts.notes}`],
     ["resolved", `Resolved · ${counts.resolved}`],
   ];
+  const current = !ai && filter === "ai" ? "open" : filter;
 
   return (
     <div className="cmp">
       <div className="cmfilters">
         {filters.map(([value, label]) => (
-          <button type="button" key={value} className={filter === value ? "on" : undefined} onClick={() => setFilter(value)}>
+          <button type="button" key={value} className={current === value ? "on" : undefined} onClick={() => setFilter(value)}>
             {label}
           </button>
         ))}
@@ -164,7 +169,11 @@ export function CommentsPanel({ comments, active, aiReady, aiBusy, onPick, onCha
       <div className="cmlist">
         {comments.length === 0 && (
           <div className="info" style={{ margin: 12 }}>
-            <p>Pin comments on the diagram. Mark each one “For AI” to have the agent act on it later, or “Internal note” to keep it as a remark that is never sent anywhere.</p>
+            <p>
+              {ai
+                ? "Pin comments on the diagram. Mark each one “For AI” to have the agent act on it later, or “Internal note” to keep it as a remark that is never sent anywhere."
+                : "Pin comments on the diagram as notes for yourself or your team."}
+            </p>
             <button type="button" className="btn primary" onClick={onStartCommenting}>
               Add a comment
             </button>
@@ -172,7 +181,7 @@ export function CommentsPanel({ comments, active, aiReady, aiBusy, onPick, onCha
         )}
         {comments.length > 0 && shown.length === 0 && <div className="empty" style={{ padding: 16 }}>Nothing here.</div>}
         {shown.map((c) => {
-          const sendable = c.kind === "ai" && !c.resolved;
+          const sendable = ai && c.kind === "ai" && !c.resolved;
           return (
             <div key={c.id} className={`cmi${c.resolved ? " resolved" : ""}${active === c.id ? " active" : ""}`} onClick={() => onPick(c.id)}>
               {sendable ? (
@@ -202,10 +211,10 @@ export function CommentsPanel({ comments, active, aiReady, aiBusy, onPick, onCha
                 </div>
                 <div className="cm-text">{c.text}</div>
                 {c.reply && <div className="rep">✦ {c.reply}</div>}
-                {c.kind === "note" && !c.resolved && <div className="rep">Remark only: not sent to the AI.</div>}
+                {ai && c.kind === "note" && !c.resolved && <div className="rep">Remark only: not sent to the AI.</div>}
                 <div className="cm-acts" onClick={(e) => e.stopPropagation()}>
                   <button type="button" onClick={() => patch(c.id, { resolved: !c.resolved })}>{c.resolved ? "Reopen" : "Resolve"}</button>
-                  {!c.resolved && (
+                  {ai && !c.resolved && (
                     <button type="button" onClick={() => patch(c.id, { kind: c.kind === "ai" ? "note" : "ai" })}>{c.kind === "ai" ? "Make it a note" : "Make it for AI"}</button>
                   )}
                   <button type="button" onClick={() => onChange((list) => list.filter((x) => x.id !== c.id))}>Delete</button>
@@ -215,7 +224,7 @@ export function CommentsPanel({ comments, active, aiReady, aiBusy, onPick, onCha
           );
         })}
       </div>
-      {counts.ai > 0 && (
+      {ai && counts.ai > 0 && (
         <div className="batch">
           <div className="l">
             {selected.length} {selected.length === 1 ? "comment" : "comments"} selected · sent together with the page. Internal notes are not sent.

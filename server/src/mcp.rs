@@ -432,6 +432,7 @@ mod tests {
             relay: None,
             model: None,
             shares: None,
+            ai_clients: Vec::new(),
         });
         let call = |token: &str, version: &str, method: &str, params: Value| {
             let payload = json!({"jsonrpc":"2.0","id":42,"method":method,"params":params});

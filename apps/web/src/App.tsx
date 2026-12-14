@@ -125,7 +125,9 @@ export function App() {
   // ----- AI agent and comments -----
   const [rightTab, setRightTab] = useState<"shape" | "comments" | "ai">("shape");
   const [aiSettings, setAiSettings] = useState<AiSettings>(loadSettings);
-  const [serverAi, setServerAi] = useState<ServerAi>({ relay: false, hasKey: false, model: null });
+  // AI stays hidden until the server says this computer may use it, so it never flashes up for others.
+  const [serverAi, setServerAi] = useState<ServerAi>({ allowed: false, relay: false, hasKey: false, model: null });
+  const aiAllowed = serverAi.allowed;
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [showPins, setShowPins] = useState(true);
   const [commentDraft, setCommentDraft] = useState<CommentDraft | null>(null);
@@ -156,6 +158,13 @@ export function App() {
     setAiSettings(settings);
     saveSettings(settings);
   }, []);
+
+  useEffect(() => {
+    if (aiAllowed) return;
+    setRightTab((tab) => (tab === "ai" ? "shape" : tab));
+    setSettingsOpen(false);
+    setMcpOpen(false);
+  }, [aiAllowed]);
 
   const askAi = useCallback(
     (prompt: string, shown: string) => {
@@ -786,16 +795,24 @@ export function App() {
         { label: "Send to back", disabled: editorOff || selection.length === 0, onSelect: () => order(false) },
       ],
     },
-    {
-      label: "AI",
-      items: [
-        { label: "Connect to Claude Code…", disabled: editorOff || loadingShared, onSelect: () => setMcpOpen(true) },
-        { label: "Open the AI agent", disabled: editorOff, onSelect: () => setRightTab("ai") },
-        { label: "Add comments", disabled: editorOff, onSelect: startCommenting },
-        { label: showPins ? "Hide comment pins" : "Show comment pins", disabled: editorOff, onSelect: () => setShowPins((s) => !s) },
-        { label: "AI agent settings…", separatorBefore: true, onSelect: () => setSettingsOpen(true) },
-      ],
-    },
+    aiAllowed
+      ? {
+          label: "AI",
+          items: [
+            { label: "Connect to Claude Code…", disabled: editorOff || loadingShared, onSelect: () => setMcpOpen(true) },
+            { label: "Open the AI agent", disabled: editorOff, onSelect: () => setRightTab("ai") },
+            { label: "Add comments", disabled: editorOff, onSelect: startCommenting },
+            { label: showPins ? "Hide comment pins" : "Show comment pins", disabled: editorOff, onSelect: () => setShowPins((s) => !s) },
+            { label: "AI agent settings…", separatorBefore: true, onSelect: () => setSettingsOpen(true) },
+          ],
+        }
+      : {
+          label: "Comments",
+          items: [
+            { label: "Add comments", disabled: editorOff, onSelect: startCommenting },
+            { label: showPins ? "Hide comment pins" : "Show comment pins", disabled: editorOff, onSelect: () => setShowPins((s) => !s) },
+          ],
+        },
     { label: "Help", items: [{ label: "About OpenVisio", onSelect: () => setAboutOpen(true) }] },
   ];
 
@@ -833,7 +850,7 @@ export function App() {
           OpenVisio
         </div>
         <MenuBar menus={menus} />
-        {!editorOff && !loadingShared && <ClaudeCode key={editor.documentVersion + ":" + (shared.id ?? "")}
+        {aiAllowed && !editorOff && !loadingShared && <ClaudeCode key={editor.documentVersion + ":" + (shared.id ?? "")}
           editor={editor} fileName={fileName} open={mcpOpen} show={setMcpOpen} busy={editing !== null || pointerDown}
           notice={setNotice} />}
         <div className="title">
@@ -936,9 +953,11 @@ export function App() {
           Redo
         </button>
         <span className="hint">Scroll zoom · Right-drag pan · Double-click to edit text</span>
-        <button type="button" className={`btn ai${rightTab === "ai" ? " active" : ""}`} disabled={editorOff} onClick={() => setRightTab(rightTab === "ai" ? "shape" : "ai")}>
-          ✦ AI agent
-        </button>
+        {aiAllowed && (
+          <button type="button" className={`btn ai${rightTab === "ai" ? " active" : ""}`} disabled={editorOff} onClick={() => setRightTab(rightTab === "ai" ? "shape" : "ai")}>
+            ✦ AI agent
+          </button>
+        )}
         <div className="zoom">
           <button type="button" className="btn" onClick={() => zoomBy(0.8)} aria-label="Zoom out">−</button>
           <span>{Math.round(zoom * 100)}%</span>
@@ -971,7 +990,7 @@ export function App() {
             onRemoveCustom={removeCustomShape}
             onPlace={placeShape}
             header={
-              <div className="aichips">
+              aiAllowed && <div className="aichips">
                 <button type="button" style={{ background: "var(--ai)" }} onClick={() => askAi(QUICK_PROMPTS.review, "Review diagram")}>✦ AI review</button>
                 <button type="button" style={{ background: "#e08a00" }} onClick={() => askAi(QUICK_PROMPTS.tidy, "Tidy layout")}>Tidy layout</button>
                 <button type="button" style={{ background: "var(--primary)" }} onClick={() => askAi(QUICK_PROMPTS.fix, "Fix issues")}>AI fix</button>
@@ -1025,6 +1044,7 @@ export function App() {
               showPins={showPins}
               active={activeComment}
               draft={commentDraft}
+              ai={aiAllowed}
               onPick={(id) => {
                 setActiveComment(id);
                 setRightTab("comments");
@@ -1091,13 +1111,14 @@ export function App() {
               <button type="button" role="tab" aria-selected={rightTab === "comments"} className={rightTab === "comments" ? "on" : undefined} onClick={() => setRightTab("comments")}>
                 Comments{comments.length > 0 ? ` · ${comments.length}` : ""}
               </button>
-              <button type="button" role="tab" aria-selected={rightTab === "ai"} className={rightTab === "ai" ? "on" : undefined} onClick={() => setRightTab("ai")}>✦ AI</button>
+              {aiAllowed && <button type="button" role="tab" aria-selected={rightTab === "ai"} className={rightTab === "ai" ? "on" : undefined} onClick={() => setRightTab("ai")}>✦ AI</button>}
             </div>
             {rightTab === "shape" && <PropertiesPanel editor={editor} onDuplicate={duplicate} onDelete={deleteSelection} onOrder={order} />}
             {rightTab === "comments" && (
               <CommentsPanel
                 comments={comments}
                 active={activeComment}
+                ai={aiAllowed}
                 aiReady={aiReady}
                 aiBusy={ai.busy}
                 onPick={setActiveComment}
@@ -1106,7 +1127,7 @@ export function App() {
                 onStartCommenting={startCommenting}
               />
             )}
-            {rightTab === "ai" && (
+            {aiAllowed && rightTab === "ai" && (
               <AiPanel
                 ai={ai}
                 settings={aiSettings}
@@ -1196,7 +1217,7 @@ export function App() {
           <div className="dialog share-loading">Opening the shared drawing…</div>
         </div>
       )}
-      {settingsOpen && <AiSettingsDialog settings={aiSettings} server={serverAi} onSave={updateAiSettings} onClose={() => setSettingsOpen(false)} />}
+      {aiAllowed && settingsOpen && <AiSettingsDialog settings={aiSettings} server={serverAi} onSave={updateAiSettings} onClose={() => setSettingsOpen(false)} />}
       {aboutOpen && (
         <div className="dim" onMouseDown={() => setAboutOpen(false)}>
           <div className="dialog" role="dialog" aria-label="About OpenVisio" onMouseDown={(e) => e.stopPropagation()}>

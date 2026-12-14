@@ -8,6 +8,10 @@
 //! OpenAI-compatible endpoint chosen by whoever runs it (`--ai-url`). That
 //! is for endpoints that refuse calls made straight from a browser. The
 //! target is fixed at start-up, so the relay cannot be pointed elsewhere.
+//!
+//! `--ai-client` limits every AI feature (the AI agent, the relay and pairing
+//! with Claude Code) to the listed client addresses. Other visitors are told
+//! AI is off, so the app hides it, and the AI endpoints refuse them.
 
 mod share;
 mod mcp;
@@ -19,8 +23,9 @@ use std::time::Duration;
 
 use axum::{
     body::Body,
-    extract::State,
+    extract::{ConnectInfo, State},
     http::{header, HeaderMap, HeaderValue, Method, Request, Response, StatusCode},
+    middleware::{self, Next},
     routing::{get, post},
     Router,
 };
@@ -70,6 +75,14 @@ struct Args {
     #[arg(long, env = "OPENVISIO_AI_CA_FILE")]
     ai_ca_file: Option<PathBuf>,
 
+    /// Only this client IP address may use AI features: the AI agent, the AI
+    /// relay and pairing with Claude Code. Everyone else sees no AI in the app.
+    /// Repeat the option or separate addresses with commas to allow several.
+    /// Without it, AI is available to everyone. The address is the one this
+    /// server sees, so behind a reverse proxy it is the proxy's address.
+    #[arg(long = "ai-client", env = "OPENVISIO_AI_CLIENT", value_delimiter = ',', value_name = "IP")]
+    ai_clients: Vec<IpAddr>,
+
     /// Folder for shared drawings. Default: "openvisio-data" next to this program.
     #[arg(long, env = "OPENVISIO_DATA_DIR")]
     data_dir: Option<PathBuf>,
@@ -99,6 +112,36 @@ struct AppState {
     relay: Option<Relay>,
     model: Option<String>,
     shares: Option<Arc<share::Shares>>,
+    /// Client addresses allowed to use AI features; empty allows everyone.
+    ai_clients: Vec<IpAddr>,
+}
+
+impl AppState {
+    fn ai_allowed(&self, client: IpAddr) -> bool {
+        ai_allowed(&self.ai_clients, client)
+    }
+}
+
+/// An IPv4 client reaching an IPv6 socket shows up as ::ffff:a.b.c.d;
+/// compare it as the plain IPv4 address it is.
+fn ai_allowed(allowed: &[IpAddr], client: IpAddr) -> bool {
+    allowed.is_empty() || allowed.iter().any(|ip| ip.to_canonical() == client.to_canonical())
+}
+
+/// Refuses AI endpoints to clients that `--ai-client` does not list.
+/// `/api/ai` itself stays open so the app can learn that AI is off.
+async fn ai_gate(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    request: Request<Body>,
+    next: Next,
+) -> Response<Body> {
+    let path = request.uri().path();
+    let gated = path.starts_with("/api/ai/") || path == "/api/mcp" || path.starts_with("/api/mcp/") || path == "/mcp";
+    if gated && !state.ai_allowed(peer.ip()) {
+        return json_error(StatusCode::FORBIDDEN, "AI features are not available from this computer.");
+    }
+    next.run(request).await
 }
 
 /// Largest request the relay accepts and largest answer it passes back.
@@ -170,8 +213,13 @@ fn json_error(status: StatusCode, message: &str) -> Response<Body> {
 }
 
 /// Tells the app whether the relay is on. Never includes the key.
-async fn ai_config(State(state): State<Arc<AppState>>) -> Response<Body> {
+async fn ai_config(State(state): State<Arc<AppState>>, ConnectInfo(peer): ConnectInfo<SocketAddr>) -> Response<Body> {
+    if !state.ai_allowed(peer.ip()) {
+        let body = serde_json::json!({ "allowed": false, "relay": false, "hasKey": false, "model": null });
+        return json(StatusCode::OK, body.to_string());
+    }
     let body = serde_json::json!({
+        "allowed": true,
         "relay": state.relay.is_some(),
         "hasKey": state.relay.as_ref().is_some_and(|r| r.key.is_some()),
         "model": state.model,
@@ -322,6 +370,10 @@ async fn main() {
             if relay.key.is_some() { "with the server's key" } else { "each person brings a key" }
         );
     }
+    if !args.ai_clients.is_empty() {
+        let list: Vec<String> = args.ai_clients.iter().map(|ip| ip.to_string()).collect();
+        println!("  AI features:           only for {}", list.join(", "));
+    }
     let shares = if args.no_sharing {
         None
     } else {
@@ -349,7 +401,7 @@ async fn main() {
     }
 
     let mcp = args.enable_mcp.then(|| mcp::Bridge::new(args.mcp_workspace));
-    let state = Arc::new(AppState { mcp, relay, model: args.ai_model.clone(), shares });
+    let state = Arc::new(AppState { mcp, relay, model: args.ai_model.clone(), shares, ai_clients: args.ai_clients.clone() });
     let app = Router::new()
         .route("/mcp", post(mcp::rpc))
         .route("/api/mcp", get(mcp::config))
@@ -365,9 +417,41 @@ async fn main() {
         .route("/api/ai", get(ai_config))
         .route("/api/ai/chat/completions", post(ai_relay))
         .fallback(serve)
+        .layer(middleware::from_fn_with_state(state.clone(), ai_gate))
         .with_state(state);
+    let app = app.into_make_service_with_connect_info::<SocketAddr>();
     if let Err(error) = axum::serve(listener, app).with_graceful_shutdown(shutdown()).await {
         eprintln!("Server error: {error}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ai_allowed;
+    use std::net::IpAddr;
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn everyone_when_no_client_is_set() {
+        assert!(ai_allowed(&[], ip("10.0.0.7")));
+    }
+
+    #[test]
+    fn only_listed_clients() {
+        let allowed = [ip("192.168.1.20"), ip("fd00::5")];
+        assert!(ai_allowed(&allowed, ip("192.168.1.20")));
+        assert!(ai_allowed(&allowed, ip("fd00::5")));
+        assert!(!ai_allowed(&allowed, ip("192.168.1.21")));
+        assert!(!ai_allowed(&allowed, ip("127.0.0.1")));
+    }
+
+    #[test]
+    fn ipv4_through_an_ipv6_socket() {
+        assert!(ai_allowed(&[ip("192.168.1.20")], ip("::ffff:192.168.1.20")));
+        assert!(ai_allowed(&[ip("::ffff:192.168.1.20")], ip("192.168.1.20")));
     }
 }
