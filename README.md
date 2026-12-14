@@ -34,7 +34,7 @@ Early, and usable for simple diagrams.
 - Theme colours (Visio 2013 and later, including theme variants), gradient fills, rounded corners and text that mixes bold, italic, colours and sizes are drawn as Visio draws them, in the viewer and in the editor
 - **Edit a copy** turns such a file into an editable drawing. This is a simplification: groups are taken apart and connectors are routed again.
 
-Everything happens in the browser; nothing is uploaded, except a drawing you share and what you send to the AI endpoint you set up yourself.
+Drawings stay in the browser unless you share them, use an AI endpoint, pair a drawing with Claude Code or enable workspace backups.
 
 Saved files are checked by reading them back with OpenVisio's own reader. They have not yet been opened in Microsoft Visio itself, so please report anything Visio complains about.
 
@@ -79,15 +79,16 @@ Copy `target/release/openvisio` (`openvisio.exe` on Windows) to any machine; it 
 | --- | --- | --- | --- |
 | `--host` | `OPENVISIO_HOST` | `0.0.0.0` | Address to listen on. Use `127.0.0.1` to serve this computer only. |
 | `--port`, `-p` | `OPENVISIO_PORT` | `8080` | Port to listen on. |
-
 | `--no-open` | `OPENVISIO_NO_OPEN` | off | Windows only: do not open the app in the browser when the server starts. |
 | `--data-dir` | `OPENVISIO_DATA_DIR` | `openvisio-data` next to the program | Folder where shared drawings are stored. |
-| `--no-sharing` | `OPENVISIO_NO_SHARING` | off | Turn sharing off: the Share button is hidden and drawings stay in each person's browser. |
+| `--no-sharing` | `OPENVISIO_NO_SHARING` | off | Hide the Share button and disable collaboration. MCP is configured separately. |
+| `--enable-mcp` | `OPENVISIO_ENABLE_MCP` | off | Enable [Claude Code live editing](#claude-code-live-editing). |
+| `--mcp-workspace` | `OPENVISIO_MCP_WORKSPACE` | off | Optional directory for versioned VSDX copies. Requires `OPENVISIO_MCP_WORKSPACE_KEY`. |
 | `--ai-url` | `OPENVISIO_AI_URL` | off | Base URL of an OpenAI-compatible API. Turns on the AI relay (see below). |
 | | `OPENVISIO_AI_KEY` | none | API key the relay adds to every request. |
 | `--ai-model` | `OPENVISIO_AI_MODEL` | none | Model the app suggests when it uses the relay. |
 
-The server has no login. Anyone who can reach the port can use the app. Diagrams stay in each person's browser and reach the server only when someone shares one.
+The editor has no login. Anyone who can reach the port can use the app. Restrict access to trusted users. MCP access requires a separate pairing.
 
 ## Shared drawings
 
@@ -108,6 +109,31 @@ The person who pressed Start sharing is its owner. In the Share dialog the owner
 - press **Stop sharing**: the drawing is removed from the server and stays in the owner's browser. Everyone else is told that sharing ended, and can still download a copy.
 
 The owner is recognised by a key kept in the browser that shared the drawing, so these controls work only from that browser. The link cannot be guessed, but anyone who has it can open the drawing, so share it only with the people you mean to. Shared drawings are kept in the data folder (`--data-dir`) until sharing is stopped. **New** or **Open** leaves a shared drawing; the link brings you back.
+
+## Claude Code live editing
+
+The optional MCP server connects Claude Code to one editable drawing in an open tab. The built-in AI endpoint and its API key are independent of this connection.
+
+1. Start the new server binary. For local use, run `./openvisio --host 127.0.0.1 --enable-mcp`. For a remote deployment, use HTTPS or a localhost tunnel. A reverse proxy must preserve the external Host and Authorization headers and allow WebSocket upgrades on `/api/mcp/live`.
+2. Open the drawing at the server address. For files in the read-only viewer, choose **Edit a copy** first. Keep the original file because conversion simplifies some Visio features.
+3. Choose **AI → Connect to Claude Code…** and choose read-only access, review every edit (default), or automatic application of routine edits. Click **Connect this drawing** and then **Copy command**.
+4. Run the command in your project terminal. It adds a uniquely named HTTP MCP server at `/mcp` to Claude Code. Start Claude Code there and check `/mcp`. The command contains a private bearer token and can be stored in your shell history and Claude configuration. Never commit or share it.
+5. Try “Read the current OpenVisio diagram. Insert a firewall on the Backup link between Internet and Router, leaving the other branch unchanged.” In review mode, approve the result in the browser within 60 seconds. Uncheck individual edits to approve a subset. Changes appear in the editor and propagate to other participants in an existing shared drawing.
+
+Browser edits are visible on the next MCP read. The active page follows the tab. The agent can inspect the selection, search labels, trace links, render the page, validate operations, apply edits, lay out shapes, undo its own edits and request a VSDX save. The selection, page description and screenshot exclude review comments. Any drawing content returned to Claude may reach its model provider.
+
+**Scope and conflicts.** Each pairing has its own token. Open and pair another tab for a separate connection. The browser reconnects after network loss. Use the Claude Code indicator to disconnect. Closing or reloading the tab, opening a new drawing, or changing sharing sessions ends the pairing. Remove obsolete entries with the `claude mcp remove` command shown in the dialog. An edit requires the latest `get_diagram` revision. If the page changes while reviewing, read it again. The agent's undo history covers up to 25 recent edits in the pairing and refuses conflicting reversals. Even in automatic mode, risky edits, undo and browser downloads require confirmation.
+
+### Optional VSDX workspace
+
+By default, **Save** and the MCP tool `save_vsdx` download a copy through the browser. To also save versioned server copies, configure a private directory and supply a random workspace key of at least 32 characters through the server environment.
+
+```sh
+# Set OPENVISIO_MCP_WORKSPACE_KEY through your environment or secret manager first.
+./openvisio --host 127.0.0.1 --enable-mcp --mcp-workspace /srv/openvisio/backups
+```
+
+Enter the same key in the pairing dialog to opt in. It stays in tab memory and is separate from the Claude token. The browser uploads a full VSDX, including notes, on pairing and after about 1.4 seconds without changes. `save_vsdx` also requests an immediate snapshot. The Claude Code indicator opens the status dialog. Wait for a saved filename before closing the tab. The server keeps the latest ten copies per pairing, each up to 32 MiB, using generated filenames. Store the directory outside any web root and manage old pairings according to your retention policy. Server backups are one-way. The original disk file is never overwritten or watched.
 
 ## AI agent
 

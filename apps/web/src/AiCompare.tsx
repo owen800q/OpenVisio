@@ -82,7 +82,8 @@ function Drawing({ title, page, diff, before }: {
   );
 }
 
-export function AiCompare({ full, onApply, onClose }: {
+export function AiCompare({ full, onApply, onClose, title = "Review changes" }: {
+  title?: string;
   full: Preview; onApply(preview?: Preview): void; onClose(): void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
@@ -102,7 +103,7 @@ export function AiCompare({ full, onApply, onClose }: {
     <dialog className="ai-compare" ref={dialog} aria-label="Review diagram changes"
       onCancel={onClose} onKeyDown={(e) => e.stopPropagation()}>
       <header>
-        <strong>Review changes</strong>
+        <strong>{title}</strong>
         <div className="compare-switch" role="group" aria-label="Preview mode">
           {["Before", "Both", "After"].map((name) => (
             <button key={name} aria-pressed={view === name} onClick={() => setView(name)}>{name}</button>

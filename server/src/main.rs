@@ -10,6 +10,7 @@
 //! target is fixed at start-up, so the relay cannot be pointed elsewhere.
 
 mod share;
+mod mcp;
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -76,6 +77,14 @@ struct Args {
     /// Turn off sharing: drawings then stay in each person's browser only.
     #[arg(long, env = "OPENVISIO_NO_SHARING")]
     no_sharing: bool,
+
+    /// Allow a browser to pair its open drawing with Claude Code.
+    #[arg(long, env = "OPENVISIO_ENABLE_MCP")]
+    enable_mcp: bool,
+
+    /// Optional directory for versioned VSDX copies. Requires OPENVISIO_MCP_WORKSPACE_KEY.
+    #[arg(long, env = "OPENVISIO_MCP_WORKSPACE", requires = "enable_mcp")]
+    mcp_workspace: Option<PathBuf>,
 }
 
 struct Relay {
@@ -86,6 +95,7 @@ struct Relay {
 }
 
 struct AppState {
+    mcp: Option<mcp::Bridge>,
     relay: Option<Relay>,
     model: Option<String>,
     shares: Option<Arc<share::Shares>>,
@@ -338,8 +348,13 @@ async fn main() {
         open_browser(&local);
     }
 
-    let state = Arc::new(AppState { relay, model: args.ai_model.clone(), shares });
+    let mcp = args.enable_mcp.then(|| mcp::Bridge::new(args.mcp_workspace));
+    let state = Arc::new(AppState { mcp, relay, model: args.ai_model.clone(), shares });
     let app = Router::new()
+        .route("/mcp", post(mcp::rpc))
+        .route("/api/mcp", get(mcp::config))
+        .route("/api/mcp/live", get(mcp::live))
+        .route("/api/mcp/workspace/{id}", post(mcp::save))
         .route("/api/share", get(share::config))
         .route("/api/shares", post(share::create))
         .route("/api/shares/{id}", get(share::info).delete(share::stop))
