@@ -400,7 +400,7 @@ function tryParse(text: string): Record<string, unknown> | undefined {
   return asObject(parseLoose(text));
 }
 
-const isAnswer = (o: Record<string, unknown> | undefined): o is Record<string, unknown> => o !== undefined && ("operations" in o || "reply" in o);
+const isAnswer = (o: Record<string, unknown> | undefined): o is Record<string, unknown> => o !== undefined && ("operations" in o || "reply" in o || "tool" in o);
 /** The answer itself, or one wrapped one level deep, e.g. {"response": {...}}. */
 function answerIn(o: Record<string, unknown> | undefined): Record<string, unknown> | undefined {
   if (!o) return undefined;
@@ -458,6 +458,14 @@ function stripThinking(content: string): string {
   return (close >= 0 ? text.slice(text.indexOf(">", close) + 1) : text).trim();
 }
 
+/** Share the reply parser so fenced or provider-wrapped calls work too.
+ * Only complete calls can request inspection, never a truncated draft. */
+export function parseDiagramTool(content: string): Record<string, unknown> | undefined {
+  const found = extractAnswer(stripThinking(content));
+  if (!found || found.partial || typeof found.value["tool"] !== "string") return undefined;
+  return found.value;
+}
+
 /**
  * Read the model's answer. A well-formed answer is a JSON object with
  * `reply` and `operations`; anything else is shown as plain text.
@@ -469,6 +477,9 @@ export function parseAiReply(content: string): AiReply {
   const found = extractAnswer(text);
   if (!found) return { reply: text.slice(0, 20000), operations: [], prose: true };
   const o = found.value;
+  // A draft supplied to simulate is never an instruction to edit, including
+  // when tools are disabled, or during repair and post-apply checks.
+  if ("tool" in o) return { reply: "The agent requested a diagram tool instead of a final answer.", operations: [], prose: true };
   const list = Array.isArray(o["operations"]) ? o["operations"].slice(0, MAX_OPERATIONS) : [];
   const operations: AiOperation[] = [];
   const rejected: string[] = [];

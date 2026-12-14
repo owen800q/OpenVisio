@@ -26,6 +26,8 @@ export interface AiSettings {
   jsonMode: boolean;
   /** Try up to two corrections for invalid operations or newly introduced layout problems. */
   autoRepair: boolean;
+  diagramTools: boolean;
+  previewPictures: boolean;
 }
 
 export interface Preset {
@@ -60,6 +62,8 @@ export const DEFAULT_SETTINGS: AiSettings = {
   checkWithPicture: false,
   jsonMode: true,
   autoRepair: true,
+  diagramTools: true,
+  previewPictures: false,
 };
 
 const STORAGE_KEY = "openvisio.ai";

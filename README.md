@@ -105,6 +105,18 @@ Try “Insert a firewall on the Backup link” or “Move the branch starting at
 
 Before applying, the editor simulates the changes and checks for new layout problems such as overlaps, crossing connectors and overflowing plain text. These checks are approximate. With automatic correction enabled, the editor can ask for up to two corrections. Repairs, partial answers, deletions and warnings always wait for review, even with automatic application enabled. If the page changes while you wait, ask again for a fresh preview. For review comments, only pins explicitly confirmed by the agent in a complete answer are resolved.
 
+### Reviewing and refining edits
+
+Open **Preview** on a proposal to compare the original and proposed page. Green marks additions, red removals, orange movement and blue other edits. Switch between **Before**, **Both** and **After** or focus on the changed area. Uncheck an edit to recalculate the result. If a connector depends on a shape you excluded, include the shape again or exclude the connector too. **Apply selected** commits the displayed result as one undo step. Partial approval leaves review comments open and skips the automatic follow-up check.
+
+For a follow-up such as “make the middle one blue”, the agent gets the last six applied groups on this page, including current IDs, spatial order and recent fill changes. Each group lists up to 32 additions and 32 changed items. This context is kept in the current conversation. Clearing the conversation or opening a different drawing resets it.
+
+### Diagram tools
+
+With diagram tools enabled, the model may spend up to three extra rounds inspecting a selection, finding labels, tracing a branch, looking for free space or simulating a draft. These read-only tools use the same chat endpoint and JSON format. Tool requests never apply changes. If your model struggles with tool calls or you want fewer requests, turn them off in AI settings.
+
+Pictures of the original page and a simulated draft are optional and disabled by default. Enabling this setting lets a vision model request one comparison per turn. These images can contain visible text and embedded pictures. Internal notes are excluded. The picture setting for checks after Apply is separate.
+
 **When the endpoint refuses browsers.** Many cloud APIs do not accept calls made straight from a web page (CORS). For those, the server can relay the requests:
 
 ```sh
