@@ -594,3 +594,82 @@ describe("changing how shapes look", () => {
     expect(changes[0]!.text).toContain("sent to the back");
   });
 });
+
+describe("local AI edits", () => {
+  const insert = { op: "insert", from: "a", to: "b", shape: "process" } as const;
+
+  it("follows the branch without moving a sibling or looping back to the source", () => {
+    const p = page();
+    p.nodes.push({ ...p.nodes[1]!, id: "other", x: 640 });
+    p.edges.push({ ...p.edges[0]!, id: "sibling", to: { node: "other" } },
+      { ...p.edges[0]!, id: "loop", from: { node: "b" }, to: { node: "a" } });
+    const result = applyOperations(p, [{ ...insert, edge: "e1" }], lookup);
+    expect(result.skipped).toEqual([]);
+    expect(result.page.nodes[1]!.y).toBeGreaterThan(p.nodes[1]!.y);
+    expect(result.page.nodes[0]).toBe(p.nodes[0]);
+    expect(result.page.nodes[2]).toBe(p.nodes[2]);
+  });
+
+  it("does not create a path between disconnected nodes", () => {
+    const p = page();
+    p.edges = [];
+    const result = applyOperations(p, [insert], lookup);
+    expect(result.page).toBe(p);
+    expect(result.skipped[0]).toContain("No matching connector");
+  });
+
+  it("requires an exact connector id for parallel links and preserves the chosen label and style", () => {
+    const p = page();
+    p.edges.push({ ...p.edges[0]!, id: "backup", text: "Backup", dash: "dashed" });
+    expect(applyOperations(p, [insert], lookup).page).toBe(p);
+    expect(applyOperations(p, [{ ...insert, edge: "missing" }], lookup).page).toBe(p);
+    const reply = parseAiReply(JSON.stringify({ operations: [{ ...insert, op: "insert_on_edge", edge: "backup" }] }));
+    const { page: next } = applyOperations(p, reply.operations, lookup);
+    expect(next.edges[0]).toBe(p.edges[0]);
+    expect(next.edges[1]).toMatchObject({ text: "Backup", dash: "dashed", to: { node: next.nodes[2]!.id } });
+    expect(next.edges[2]).toMatchObject({ text: "", dash: "dashed", to: { node: "b" } });
+  });
+
+  it("rejects the whole rewire when one endpoint is missing", () => {
+    const p = page();
+    const result = applyOperations(p, [{ op: "update_edge", id: "e1", from: "b", to: "missing", text: "wrong" }], lookup);
+    expect(result.page).toBe(p);
+    expect(result.skipped).toHaveLength(1);
+    expect(parseAiReply('{"operations":[{"op":"update_edge","id":"e1","from":"","to":"a"}]}').rejected).toHaveLength(1);
+  });
+
+  it("never expands an empty selection to a page-wide layout", () => {
+    expect(parseAiReply('{"operations":[{"op":"layout","ids":[]}]}').rejected).toHaveLength(1);
+  });
+
+  it("detects exact occlusion and text overflow", () => {
+    const p = page();
+    const next = applyOperations(p, [{ op: "update_node", id: "b", y: 96, text: "too much text ".repeat(40) }], lookup);
+    const issues = newLayoutIssues(p, next.page).join(" ");
+    expect(issues).toContain("overlap");
+    expect(issues).toContain("overflowing text");
+  });
+
+  it("checks new route crossings and obstacles without flagging unchanged ones", () => {
+    const p = page();
+    const after = structuredClone(p);
+    after.edges.push({ ...p.edges[0]!, id: "cross", from: { x: 10, y: 205 }, to: { x: 520, y: 205 } });
+    after.nodes.push({ ...p.nodes[0]!, id: "obstacle", x: 300, y: 175 });
+    const issues = newLayoutIssues(p, after).join(" ");
+    expect(issues).toContain("cross.");
+    expect(issues).toContain("passes through obstacle");
+    expect(newLayoutIssues(after, after)).toEqual([]);
+  });
+});
+
+it("moves a whole branch but leaves a service shared by a second branch in place", () => {
+  const p = page();
+  p.nodes.push({ ...p.nodes[1]!, id: "shared", y: 480 }, { ...p.nodes[0]!, id: "external", x: 600 });
+  for (const id of ["b", "external"]) {
+    p.edges.push({ ...DEFAULT_EDGE, id: "edge-" + id, from: { node: id }, to: { node: "shared" } });
+  }
+  const reply = parseAiReply('{"operations":[{"op":"move_subgraph","id":"a","dx":72}]}');
+  const next = applyOperations(p, reply.operations, lookup).page;
+  expect(next.nodes.map((n) => n.x)).toEqual([168, 168, 96, 600]);
+  expect(next.edges).toEqual(p.edges);
+});

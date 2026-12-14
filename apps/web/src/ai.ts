@@ -24,7 +24,7 @@ export interface AiSettings {
   checkWithPicture: boolean;
   /** Ask for JSON output (response_format json_object), on endpoints that accept it. */
   jsonMode: boolean;
-  /** When some operations cannot be used, send the reasons back once and take the corrected answer. */
+  /** Try up to two corrections for invalid operations or newly introduced layout problems. */
   autoRepair: boolean;
 }
 

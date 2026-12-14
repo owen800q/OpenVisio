@@ -136,10 +136,15 @@ export function AiPanel({ ai, settings, pageSummary, hasSelection, onOpenSetting
                     <span>Skipped: {s}</span>
                   </div>
                 ))}
+                {m.proposal.warnings.map((warning, i) => (
+                  <div className="ch skipped" key={`warning${i}`}>
+                    <b>!</b><span>Review: {warning}</span>
+                  </div>
+                ))}
                 {m.proposal.state === "pending" && (
                   <div className="acts">
                     <button type="button" className="btn ai" onClick={() => ai.apply(m.id)}>
-                      Apply all
+                      {m.proposal.skipped.length ? "Apply available changes" : "Apply all"}
                     </button>
                     <button type="button" className="btn line" onClick={() => ai.discard(m.id)}>
                       Discard

@@ -21,6 +21,9 @@ import {
   type NodeStyle,
   type Routing,
 } from "./model.js";
+import { routePage, type Point } from "./routing.js";
+import { wrapText } from "../text.js";
+import { fontFamily } from "../richtext.js";
 import { freeSpot, layeredLayout, type FlowDirection, type Side } from "./layout.js";
 
 /** A shape the agent may place, as the app's catalogue describes it. */
@@ -68,8 +71,9 @@ export type AiOperation =
   | ({ op: "update_node"; id: string; shape?: string; text?: string; x?: number; y?: number; w?: number; h?: number; angle?: number; order?: "front" | "back" } & NodeLook)
   | ({ op: "add_edge"; id?: string; from: string; to: string } & EdgeLook)
   | ({ op: "update_edge"; id: string; from?: string; to?: string } & EdgeLook)
-  | ({ op: "insert"; id?: string; from: string; to: string; shape: string; text?: string } & NodeLook)
+  | ({ op: "insert"; edge?: string; id?: string; from: string; to: string; shape: string; text?: string } & NodeLook)
   | { op: "delete"; id: string; keep_contents?: boolean }
+  | { op: "move_subgraph"; id: string; dx: number; dy: number }
   | { op: "move"; items: { id: string; x: number; y: number }[] }
   | { op: "arrange"; ids: string[]; layout: "row" | "column" | "grid"; x?: number; y?: number; gap?: number; columns?: number }
   | { op: "align"; ids: string[]; edge: AlignEdge }
@@ -88,6 +92,8 @@ export interface AiReply {
   prose?: boolean;
   /** Operations that could not be read, each with the reason, so the model can be asked to correct them. */
   rejected?: string[];
+  /** Review pin numbers the model says it addressed in full. */
+  addressed?: number[];
 }
 
 export interface AiChange {
@@ -133,7 +139,7 @@ const OP_ALIASES: Record<string, string> = {
   connect: "add_edge", add_connector: "add_edge", add_link: "add_edge", add_connection: "add_edge", create_edge: "add_edge",
   update_connector: "update_edge", modify_edge: "update_edge", edit_edge: "update_edge",
   remove: "delete", delete_node: "delete", delete_edge: "delete", delete_shape: "delete", delete_connector: "delete", remove_node: "delete", remove_edge: "delete",
-  insert_node: "insert", insert_between: "insert", auto_layout: "layout", relayout: "layout",
+  insert_on_edge: "insert", replace_node: "update_node", insert_node: "insert", insert_between: "insert", auto_layout: "layout", relayout: "layout",
 };
 
 /** Accept the field names other tools use for the same thing. */
@@ -233,11 +239,19 @@ function readOperation(raw: unknown): AiOperation | string {
       if (!from || !to) return 'add_edge needs "from" and "to"';
       return compact({ op: "add_edge" as const, id, from, to, ...line });
     case "update_edge":
+      if (("from" in o && !from) || ("to" in o && !to)) return "invalid connector endpoint";
       if (!id) return 'update_edge needs "id", the connector\'s id';
       return compact({ op: "update_edge" as const, id, from, to, ...line });
     case "insert":
+      if ("edge" in o && !str(o["edge"], 64)) return "invalid connector id";
       if (!from || !to || !shape) return 'insert needs "from", "to" and "shape"';
-      return compact({ op: "insert" as const, id, from, to, shape, text: str(o["text"]), ...look });
+      return compact({ op: "insert" as const, edge: str(o["edge"], 64), id, from, to, shape, text: str(o["text"]), ...look });
+    case "move_subgraph": {
+      const dx = num(o["dx"] ?? 0, -5000, 5000);
+      const dy = num(o["dy"] ?? 0, -5000, 5000);
+      if (!id || dx === undefined || dy === undefined || (!dx && !dy)) return "move_subgraph needs a root id and an offset";
+      return { op: "move_subgraph", id, dx, dy };
+    }
     case "move": {
       const raw = Array.isArray(o["items"]) ? o["items"].slice(0, MAX_MOVES) : [];
       const items = raw.flatMap((item: unknown) => {
@@ -251,6 +265,7 @@ function readOperation(raw: unknown): AiOperation | string {
     }
     case "layout": {
       const ids = idList(o["ids"]);
+      if ("ids" in o && !ids.length) return "layout needs a nonempty selection when ids is supplied";
       const direction = oneOf(o["direction"], ["down", "right"] as const);
       return compact({ op: "layout" as const, ids: ids.length > 0 ? ids : undefined, direction, gap: num(o["gap"], 8, 1000) });
     }
@@ -466,6 +481,8 @@ export function parseAiReply(content: string): AiReply {
   const before = text.slice(0, found.start).replace(/```(?:json)?/gi, "").trim();
   const reply = str(o["reply"], 20000) ?? (before ? before.slice(0, 20000) : operations.length > 0 ? "" : text.slice(0, 20000));
   const result: AiReply = { reply, operations };
+  if (Array.isArray(o["addressed"])) result.addressed = o["addressed"].slice(0, MAX_OPERATIONS).filter(Number.isSafeInteger);
+  if (Array.isArray(o["operations"]) && o["operations"].length > MAX_OPERATIONS) rejected.push("Too many operations. The remaining changes were omitted.");
   if (found.partial) result.partial = true;
   if (rejected.length > 0) result.rejected = rejected.slice(0, 40);
   return result;
@@ -645,7 +662,7 @@ export function applyOperations(
   page: DiagramPage,
   operations: AiOperation[],
   lookup: ShapeLookup,
-): { page: DiagramPage; changes: AiChange[]; skipped: string[] } {
+): { page: DiagramPage; changes: AiChange[]; skipped: string[]; changedOperations: AiOperation[] } {
   let nodes = [...page.nodes];
   let edges = [...page.edges];
   let comments = page.comments;
@@ -814,22 +831,48 @@ export function applyOperations(
     return grown;
   };
 
-  /**
-   * Make room in a flow: every shape that starts past `line` (below it, or
-   * right of it) moves on by `amount`, and containers that the line runs
-   * through grow by as much, so what is inside them stays inside.
-   * Returns how many shapes moved.
-   */
-  const makeRoom = (vertical: boolean, line: number, amount: number): number => {
-    const parents = containers(current());
-    const holders = new Set(parents.values());
+  const connections = (graph: DiagramPage) => {
+    const incoming = new Map<string, string[]>();
+    const outgoing = new Map<string, string[]>();
+    for (const e of graph.edges) {
+      const from = endNode(graph, e.from);
+      const to = endNode(graph, e.to);
+      if (!from || !to) continue;
+      if (!outgoing.has(from)) outgoing.set(from, []);
+      outgoing.get(from)!.push(to);
+      if (!incoming.has(to)) incoming.set(to, []);
+      incoming.get(to)!.push(from);
+    }
+    return { incoming, outgoing };
+  };
+
+  /** Follow the affected branch only. A back edge must not pull the source
+   * or a sibling branch along. Grow frames only around actual movers. */
+  const makeRoom = (source: string, target: string, vertical: boolean, line: number, amount: number): number => {
+    const graph = current();
+    const parents = containers(graph);
+    const { outgoing } = connections(graph);
+    const seen = new Set([source, ...ancestors(source, parents)]);
+    const queue = [target];
     const movers = new Set<string>();
     const growers = new Set<string>();
-    for (const n of nodes) {
+    const byId = new Map(nodes.map((n) => [n.id, n]));
+    for (let i = 0; i < queue.length; i++) {
+      const id = queue[i]!;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const n = byId.get(id);
+      if (!n) continue;
       const b = boxOf(n);
-      if ((vertical ? b.y0 : b.x0) >= line) movers.add(n.id);
-      else if ((vertical ? b.y1 : b.x1) > line && holders.has(n.id) && !n.angle) growers.add(n.id);
+      if (id !== target && (vertical ? b.y0 : b.x0) < line) continue;
+      movers.add(id);
+      for (const next of outgoing.get(id) ?? []) queue.push(next);
+      for (const parent of ancestors(id, parents)) {
+        const frame = byId.get(parent)!;
+        if (!frame.angle && (vertical ? b.y1 + amount > frame.y + frame.h : b.x1 + amount > frame.x + frame.w)) growers.add(parent);
+      }
     }
+    for (const id of movers) growers.delete(id);
     const snap = snapshot();
     let count = 0;
     for (const id of movers) {
@@ -896,8 +939,11 @@ export function applyOperations(
     return holder ? { x, y, container: holder.id } : { x, y };
   };
 
+  const changedOperations: AiOperation[] = [];
   operations.forEach((op, index) => {
+    const count = changes.length;
     applyOne(op, index);
+    if (changes.length > count) changedOperations.push(op);
     // Only now: within one operation, its own shapes go exactly where it puts them.
     for (const id of placedBy(op)) pending.set(id, (pending.get(id) ?? 1) - 1);
   });
@@ -948,12 +994,20 @@ export function applyOperations(
           break;
         }
         const page0 = current();
-        let link = edges.find((e) => endNode(page0, e.from) === a!.id && endNode(page0, e.to) === b!.id);
-        if (!link) {
-          // The connector runs the other way: insert along it.
-          link = edges.find((e) => endNode(page0, e.from) === b!.id && endNode(page0, e.to) === a!.id);
-          if (link) [a, b] = [b, a];
+        const matches = edges.filter((e) => {
+          if (op.edge && e.id !== real(op.edge)) return false;
+          const from = endNode(page0, e.from);
+          const to = endNode(page0, e.to);
+          return (from === a!.id && to === b!.id) || (from === b!.id && to === a!.id);
+        });
+        if (matches.length !== 1) {
+          skipped.push(matches.length
+            ? "Multiple connectors between " + a.id + " and " + b.id + ". Specify edge by id or ask which connector."
+            : "No matching connector between " + a.id + " and " + b.id + ". Do not invent a connection.");
+          break;
         }
+        let link = matches[0]!;
+        if (endNode(page0, link.from) === b.id) [a, b] = [b, a];
         const { w, h } = def;
         const ab = boxOf(a);
         const bb = boxOf(b);
@@ -967,7 +1021,9 @@ export function applyOperations(
           const needed = (vertical ? h : w) + 2 * GAP;
           if (room < needed) {
             const line = vertical ? Math.max((ab.y1 + bb.y0) / 2, ab.y0 + 1) : Math.max((ab.x1 + bb.x0) / 2, ab.x0 + 1);
-            moved = makeRoom(vertical, line, Math.ceil((needed - room) / GRID) * GRID);
+            moved = makeRoom(a.id, b.id, vertical, line, Math.ceil((needed - room) / GRID) * GRID);
+            // A loose endpoint may have moved with the destination.
+            link = edges.find((e) => e.id === link.id)!;
           }
           const a2 = boxOf(nodes.find((n) => n.id === a!.id)!);
           const b2 = boxOf(nodes.find((n) => n.id === b!.id)!);
@@ -988,16 +1044,12 @@ export function applyOperations(
         node = paint(node, op, []);
         nodes.push(node);
         if (op.id) alias.set(op.id, node.id);
-        if (link) {
-          // The connector keeps its label and look on the first part; the second part is new.
-          const rest: DiagramEdge = { ...link, id: newId("e"), from: { node: node.id }, text: "" };
-          edges = edges.map((e) => (e.id === link!.id ? { ...e, to: { node: node.id } } : e));
-          edges.push(rest);
-        } else {
-          edges.push({ ...DEFAULT_EDGE, id: newId("e"), from: { node: a.id }, to: { node: node.id } }, { ...DEFAULT_EDGE, id: newId("e"), from: { node: node.id }, to: { node: b.id } });
-        }
+        // Keep the label on the original segment.
+        const rest: DiagramEdge = { ...link, id: newId("e"), from: { node: node.id }, text: "" };
+        edges = edges.map((e) => (e.id === link.id ? { ...e, to: { node: node.id } } : e));
+        edges.push(rest);
         const made = moved > 0 ? `, moving ${moved} shape${moved === 1 ? "" : "s"} ${vertical ? "down" : "right"} to make room` : "";
-        changes.push({ kind: "add", text: `Insert ${label(node)} between ${quote(a.text || a.name)} and ${quote(b.text || b.name)}${made}` });
+        changes.push({ kind: "add", text: `Insert ${label(node)} between ${quote(a.text || a.name)} and ${quote(b.text || b.name)} on ${link.text ? quote(link.text) : link.id}${made}` });
         break;
       }
       case "layout": {
@@ -1078,7 +1130,10 @@ export function applyOperations(
             else delete next.image;
             delete next.path;
             what.push(`shape to ${def.name}`);
-          } else skipped.push(`Unknown shape “${op.shape}”.`);
+          } else {
+            skipped.push(`Unknown shape “${op.shape}”.`);
+            break;
+          }
         }
         if (op.text !== undefined && op.text !== node.text) {
           next.text = op.text;
@@ -1109,6 +1164,34 @@ export function applyOperations(
           nodes = op.order === "front" ? [...rest, moving] : [moving, ...rest];
         }
         changes.push({ kind: "change", text: `Change ${label(node)}: ${what.join(", ")}` });
+        break;
+      }
+      case "move_subgraph": {
+        const root = findNode(op.id);
+        if (!root) {
+          skipped.push("No shape with id " + op.id + ".");
+          break;
+        }
+        // Include a downstream join only when all of its inputs travel with
+        // the branch. A shared service or a loop boundary stays in place.
+        const { incoming, outgoing } = connections(current());
+        const branch = new Set([root.id]);
+        const remaining = new Map<string, number>();
+        for (const id of branch) {
+          for (const child of outgoing.get(id) ?? []) {
+            const left = (remaining.get(child) ?? incoming.get(child)!.length) - 1;
+            remaining.set(child, left);
+            if (left === 0) branch.add(child);
+          }
+        }
+        const parents = containers(current());
+        const snap = snapshot();
+        let count = 0;
+        for (const n of nodes) {
+          if (!branch.has(n.id) || ancestors(n.id, parents).some((id) => branch.has(id))) continue;
+          count += 1 + place(n, { ...n, x: n.x + op.dx, y: n.y + op.dy }, snap);
+        }
+        changes.push({ kind: "change", text: "Move branch from " + label(root) + " (" + count + " shapes) by " + op.dx + ", " + op.dy + " px" });
         break;
       }
       case "move": {
@@ -1209,9 +1292,10 @@ export function applyOperations(
         };
         const from = end(op.from);
         const to = end(op.to);
+        if ((op.from !== undefined && !from) || (op.to !== undefined && !to)) break;
         const next = paintEdge(edge, op, what);
-        if (to) (next.to = to), what.unshift("end");
-        if (from) (next.from = from), what.unshift("start");
+        if (to) (next.to = to), what.unshift("end at " + op.to);
+        if (from) (next.from = from), what.unshift("start at " + op.from);
         if (what.length === 0) break;
         edges = edges.map((e) => (e.id === edge.id ? next : e));
         changes.push({ kind: "change", text: `Change connector ${quote(edge.text)}: ${what.join(", ")}` });
@@ -1271,7 +1355,7 @@ export function applyOperations(
   }
   const result: DiagramPage = { ...page, nodes, edges };
   if (comments) result.comments = comments;
-  return { page: changes.length > 0 ? result : page, changes, skipped };
+  return { page: changes.length > 0 ? result : page, changes, skipped, changedOperations };
 }
 
 /** The page as the model sees it: ids, shapes, text and positions. Comments are never included. */
@@ -1328,11 +1412,12 @@ export function systemPrompt(catalogue: string): string {
     "Leave operations empty when the person only asks a question or wants a review. Otherwise list the changes:",
     '- {"op":"add_node","id":"new1","shape":"<shape key>","text":"...","near":"<node id>","side":"below|right|above|left"}',
     '  Place a new node with "near" and "side", or "inside":"<container id>", and the editor finds free room there and grows the container if needed. Without either, a node that a later add_edge in the same answer connects to a shape already on the page is placed next to that shape. Give "x" and "y" only for an exact spot. Optional: w, h and style.',
-    '- {"op":"insert","from":"<node id>","to":"<node id>","shape":"<shape key>","text":"...","id":"new2"}  (puts a new step on the connector between two shapes: rewires the connector through it and moves the shapes after it to make room. Use it to add a step between two steps.)',
+    '- {"op":"insert","edge":"<connector id>","from":"<node id>","to":"<node id>","shape":"<shape key>","text":"...","id":"new2"}  (puts a new step on the connector between two shapes: rewires the connector through it and moves the shapes after it to make room. Use only for an existing connector. If several match, use the requested label or selected edge id, otherwise ask which one.)',
     '- {"op":"update_node","id":"<node id>", ...any of: text, x, y, w, h, angle, shape, order ("front" or "back"), style}',
     '- {"op":"add_edge","from":"<node id>","to":"<node id>","text":"..."}  (optional: dash solid|dashed|dotted, routing orthogonal|straight, stroke, line_width, arrows end|start|both|none; network links usually have arrows "none")',
     '- {"op":"update_edge","id":"<edge id>", ...any of: from, to, text, dash, routing, stroke, line_width, arrows}',
     '- {"op":"delete","id":"<node or edge id>"}  (optional: "keep_contents": true)',
+    '- {"op":"move_subgraph","id":"<root node id>","dx":120,"dy":0}  (shift a branch by a pixel offset, preserving relative positions. Follows outgoing edges and stops at joins with external inputs. Containers carry their contents.)',
     '- {"op":"move","items":[["<node id>",x,y],["<node id>",x,y], ...]}  (new top-left corners for many shapes at once)',
     'Style, on add_node, insert and update_node: fill, stroke, text_color as "#rrggbb"; font_size and line_width in pixels; bold, italic true or false; dash solid|dashed|dotted for the outline.',
     "Layout tools. Prefer these to working out coordinates yourself; the editor computes exact, aligned positions:",
@@ -1348,6 +1433,7 @@ export function systemPrompt(catalogue: string): string {
     "- Deleting a node also deletes every node inside it, at any depth, and every connector attached to any of them. You do not need to list those. Only to remove the frame and keep what is in it, add \"keep_contents\": true.",
     "- Moving a container moves everything inside it by the same amount, unless you also give those shapes their own new position in the same answer.",
     "- Loose connector ends follow the shapes they touch when those move.",
+    "- Preserve unrelated nodes and branches. Use update_node with shape to replace a node while preserving its id and links. Use layout with ids to tidy a selection.",
     "- Edges list the ids of the nodes they connect.",
     "- Text longer than 300 characters is shortened and ends with …; to change such text, write the whole new text.",
     "",
@@ -1394,7 +1480,7 @@ export function commentsRequest(page: DiagramPage, comments: DiagramComment[]): 
     return `${c.n}. [${where}] ${c.text.trim()}`;
   });
   return {
-    text: sendable.length > 0 ? `Please make the changes asked for in these review comments on the diagram:\n${lines.join("\n")}` : "",
+    text: sendable.length > 0 ? `Please make the changes asked for in these review comments on the diagram. Include an "addressed" array of only the comment numbers fully addressed by your operations:\n${lines.join("\n")}` : "",
     ids: sendable.map((c) => c.id),
   };
 }
@@ -1406,7 +1492,7 @@ export function commentsRequest(page: DiagramPage, comments: DiagramComment[]): 
  */
 export function repairRequest(problems: string[]): string {
   return [
-    "Some operations in your answer could not be used, so nothing on the page has changed yet:",
+    "The preview has these problems. Nothing has changed yet. Preserve all successful edits, fix only the problems, and do not add unrelated changes:",
     ...problems.slice(0, 30).map((p) => `- ${p}`),
     problems.length > 30 ? `- and ${problems.length - 30} more` : "",
     "",
@@ -1430,6 +1516,57 @@ function overlapArea(a: Box, b: Box): number {
 }
 
 /** Layout problems on a page, keyed so that problems before and after a change can be compared. */
+/** Proper intersections only. Touching endpoints and shared runs are allowed. */
+function crosses(a: Point, b: Point, c: Point, d: Point): boolean {
+  const side = (p: Point, q: Point, r: Point) =>
+    (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]);
+  return side(a, b, c) * side(a, b, d) < 0 && side(c, d, a) * side(c, d, b) < 0;
+}
+
+/** Clip the segment to the interior, allowing a one-pixel stroke at the border. */
+function cutsBox(a: Point, b: Point, box: Box): boolean {
+  let start = 0;
+  let end = 1;
+  for (const axis of [0, 1] as const) {
+    const low = (axis ? box.y0 : box.x0) + 1;
+    const high = (axis ? box.y1 : box.x1) - 1;
+    const delta = b[axis] - a[axis];
+    if (!delta) {
+      if (a[axis] <= low || a[axis] >= high) return false;
+      continue;
+    }
+    const t = (low - a[axis]) / delta;
+    const u = (high - a[axis]) / delta;
+    start = Math.max(start, Math.min(t, u));
+    end = Math.min(end, Math.max(t, u));
+  }
+  return start < end;
+}
+
+function checkRoutes(page: DiagramPage, boxes: Map<string, Box>, issues: Map<string, string>): void {
+  const frames = new Set(containers(page).values());
+  const paths = routePage(page);
+  // Sweep left to right so segments in disjoint columns are never compared.
+  const segments = [...paths].flatMap(([id, points]) => points.slice(1).map((b, i) => {
+    const a = points[i]!;
+    return { id, a, b, left: Math.min(a[0], b[0]), right: Math.max(a[0], b[0]) };
+  })).sort((a, b) => a.left - b.left);
+  const ends = new Map(page.edges.map((e) => [e.id, [endNode(page, e.from), endNode(page, e.to)]]));
+  for (let i = 0; i < segments.length; i++) {
+    const s = segments[i]!;
+    for (let j = i + 1; j < segments.length; j++) {
+      const t = segments[j]!;
+      if (t.left > s.right) break;
+      if (s.id === t.id || !crosses(s.a, s.b, t.a, t.b)) continue;
+      issues.set("cross:" + [s.id, t.id].sort().join(":"), "Connectors " + s.id + " and " + t.id + " cross.");
+    }
+    for (const [id, box] of boxes) {
+      if (box.x0 >= s.right || box.x1 <= s.left || frames.has(id) || ends.get(s.id)?.includes(id)) continue;
+      if (cutsBox(s.a, s.b, box)) issues.set("blocked:" + s.id + ":" + id, "Connector " + s.id + " passes through " + id + ".");
+    }
+  }
+}
+
 function findIssues(page: DiagramPage): Map<string, string> {
   const issues = new Map<string, string>();
   const shapes = page.nodes.filter((n) => n.type !== "text");
@@ -1441,9 +1578,10 @@ function findIssues(page: DiagramPage): Map<string, string> {
       const b = shapes[j]!;
       const bb = boxes.get(b.id)!;
       // One shape inside another is a container, not an overlap.
-      if (within(ba, bb, INSIDE_SLACK) || within(bb, ba, INSIDE_SLACK)) continue;
+      if ((area(bb) > area(ba) * 1.05 && within(ba, bb, INSIDE_SLACK)) ||
+            (area(ba) > area(bb) * 1.05 && within(bb, ba, INSIDE_SLACK))) continue;
       const shared = overlapArea(ba, bb);
-      if (shared > 0.1 * Math.min(area(ba), area(bb))) issues.set(`overlap:${a.id}:${b.id}`, `${named(a)} and ${named(b)} overlap.`);
+      if (shared > 0.1 * Math.min(area(ba), area(bb))) issues.set(`overlap:${[a.id, b.id].sort().join(":")}`, `${named(a)} and ${named(b)} overlap.`);
     }
   }
   for (const n of page.nodes) {
@@ -1456,6 +1594,13 @@ function findIssues(page: DiagramPage): Map<string, string> {
         if (!page.nodes.some((n) => n.id === end.node)) issues.set(`dangling:${e.id}:${which}`, `Connector ${e.id} ${quote(e.text)} has its ${which} on a shape that no longer exists.`);
       } else if (!endNode(page, end)) issues.set(`loose:${e.id}:${which}`, `Connector ${e.id} ${quote(e.text)} has its ${which} in empty space, not on a shape.`);
     }
+  }
+  checkRoutes(page, boxes, issues);
+  for (const n of page.nodes) {
+    if (!n.text || n.type === "image" || n.runs?.length) continue;
+    const style = n.style;
+    const lines = wrapText(n.text, Math.max(8, n.w - 12), style.fontSize, style.bold, fontFamily(style.fontFamily));
+    if (lines.length * style.fontSize * 1.25 > n.h + 1) issues.set("overflow:" + n.id, named(n) + " may have overflowing text.");
   }
   return issues;
 }
