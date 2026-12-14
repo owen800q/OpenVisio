@@ -42,6 +42,22 @@ Not there yet: `.vssx` stencils, grouping and alignment, theme effects (shadows,
 
 ## Run it on your network
 
+### Red Hat Enterprise Linux 8.10 (x86_64)
+
+Download `openvisio-rhel-8.10-x86_64.tar.gz` and its `.sha256` file from the GitHub release. For a development build, open **Actions → CI**, choose a successful run and unzip the `openvisio-rhel-8.10-x86_64` artifact. You can also start a build with **Run workflow**.
+
+From the directory containing both files, run
+
+```sh
+sha256sum -c openvisio-rhel-8.10-x86_64.tar.gz.sha256
+tar -xzf openvisio-rhel-8.10-x86_64.tar.gz
+./openvisio --host 127.0.0.1
+```
+
+Open `http://127.0.0.1:8080` locally. To serve other computers, set `--host` to the server's intranet address. The build uses Red Hat UBI 8.10 and includes the web app. Docker, Node.js and Rust are only needed for building.
+
+### Build from source
+
 Build one executable that contains the whole web app, then run it:
 
 ```sh

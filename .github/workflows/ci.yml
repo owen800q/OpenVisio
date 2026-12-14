@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+  release:
+    types: [published]
 
 permissions:
   contents: read
@@ -56,3 +59,79 @@ jobs:
             target/release/openvisio
             target/release/openvisio.exe
           if-no-files-found: error
+
+  rhel8:
+    name: RHEL 8.10 (x86_64)
+    needs: web
+    runs-on: ubuntu-latest
+    env:
+      UBI: registry.access.redhat.com/ubi8/ubi:8.10
+      ARCHIVE: openvisio-rhel-8.10-x86_64.tar.gz
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: apps/web/dist
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build against the RHEL 8.10 system libraries
+        run: |
+          docker pull "$UBI"
+          docker build --build-arg UBI="$UBI" -t openvisio-rhel-build - <<'EOF'
+          ARG UBI
+          FROM ${UBI}
+          RUN dnf install -y gcc glibc-devel && dnf clean all
+          EOF
+          docker run --rm --user "$(id -u):$(id -g)" \
+            -v "$(rustc --print sysroot):/opt/rust:ro" \
+            -v "$PWD:/src" -w /src -e HOME=/tmp \
+            openvisio-rhel-build bash -euc '
+              export PATH="/opt/rust/bin:$PATH"
+              cargo build --locked --release --bin openvisio
+            '
+      - name: Package and test the archive in a clean UBI 8.10 container
+        run: |
+          tar -C target/release -czf "$ARCHIVE" openvisio
+          sha256sum "$ARCHIVE" > "$ARCHIVE.sha256"
+          mkdir smoke
+          tar -xzf "$ARCHIVE" -C smoke
+          docker run --rm --network none --user 1000:1000 \
+            -v "$PWD/smoke:/app:ro" "$UBI" bash -euc '
+              source /etc/os-release
+              test "$VERSION_ID" = 8.10
+              test "$(uname -m)" = x86_64
+              /app/openvisio --version
+              /app/openvisio --host 127.0.0.1 --no-sharing &
+              pid=$!
+              trap "kill $pid" EXIT
+              curl -fsS --retry 5 --retry-connrefused http://127.0.0.1:8080/ -o /tmp/index.html
+              grep -qi "<html" /tmp/index.html
+              curl -fsS http://127.0.0.1:8080/api/ai
+            '
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openvisio-rhel-8.10-x86_64
+          path: |
+            ${{ env.ARCHIVE }}
+            ${{ env.ARCHIVE }}.sha256
+          if-no-files-found: error
+
+  publish-rhel8:
+    name: Attach RHEL package to the published release
+    if: github.event_name == 'release'
+    needs: rhel8
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: openvisio-rhel-8.10-x86_64
+      - name: Upload archive and checksum
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          gh release upload "$TAG" openvisio-rhel-8.10-x86_64.tar.gz{,.sha256} --repo "$GITHUB_REPOSITORY"
