@@ -112,6 +112,14 @@ export function AiSettingsDialog({ settings, server, onSave, onClose }: AiSettin
             Ask the endpoint for JSON output (used only where the endpoint supports it)
           </label>
           <label className="chk">
+            <input type="checkbox" checked={draft.diagramTools} onChange={(e) => set({ diagramTools: e.target.checked })} />
+            Let the agent inspect connections and simulate drafts (up to three extra rounds)
+          </label>
+          <label className="chk">
+            <input type="checkbox" checked={draft.previewPictures} disabled={!draft.diagramTools} onChange={(e) => set({ previewPictures: e.target.checked })} />
+            Allow the agent to request pictures of the current page and a simulated draft (vision models only)
+          </label>
+          <label className="chk">
             <input type="checkbox" checked={draft.autoRepair} onChange={(e) => set({ autoRepair: e.target.checked })} />
             Ask the agent to repair invalid edits and layout problems before applying (up to two extra requests)
           </label>

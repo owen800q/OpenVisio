@@ -5,6 +5,7 @@ import { createDiagram, type Diagram, type DiagramPage } from "@openvisio/core";
 const HISTORY_LIMIT = 200;
 
 interface State {
+  documentVersion: number;
   diagram: Diagram;
   pageIndex: number;
   selection: string[];
@@ -36,6 +37,7 @@ export interface ChangeOptions {
 }
 
 export interface Editor {
+  documentVersion: number;
   diagram: Diagram;
   page: DiagramPage;
   pageIndex: number;
@@ -69,6 +71,7 @@ export function useEditor(): Editor {
     past: [],
     future: [],
     merged: false,
+    documentVersion: 0,
     historyVersion: 0,
   }));
   const history = useRef<ExternalHistory | null>(null);
@@ -130,6 +133,7 @@ export function useEditor(): Editor {
         past: s.past.slice(0, -1),
         future: [s.diagram, ...s.future],
         merged: false,
+        documentVersion: s.documentVersion,
         historyVersion: s.historyVersion,
       };
     });
@@ -151,6 +155,7 @@ export function useEditor(): Editor {
         past: [...s.past, s.diagram],
         future: s.future.slice(1),
         merged: false,
+        documentVersion: s.documentVersion,
         historyVersion: s.historyVersion,
       };
     });
@@ -158,7 +163,7 @@ export function useEditor(): Editor {
 
   const reset = useCallback((diagram: Diagram) => {
     lastMerge.current = null;
-    setState((s) => ({ diagram, pageIndex: 0, selection: [], past: [], future: [], merged: false, historyVersion: s.historyVersion + 1 }));
+    setState((s) => ({ diagram, documentVersion: s.documentVersion + 1, pageIndex: 0, selection: [], past: [], future: [], merged: false, historyVersion: s.historyVersion + 1 }));
   }, []);
 
   const applyRemote = useCallback((diagram: Diagram) => {
@@ -184,6 +189,7 @@ export function useEditor(): Editor {
 
   return useMemo(
     () => ({
+      documentVersion: state.documentVersion,
       diagram: state.diagram,
       page: state.diagram.pages[state.pageIndex] ?? (state.diagram.pages[0] as DiagramPage),
       pageIndex: state.pageIndex,

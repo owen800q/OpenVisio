@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { isConfigured, type AiSettings } from "./ai.js";
+import { AiCompare } from "./AiCompare.js";
 import type { Ai } from "./useAi.js";
 import { ImageError, MAX_IMAGES, imageFiles, prepareImage } from "./aiImages.js";
 
@@ -23,6 +24,7 @@ export interface AiPanelProps {
 }
 
 export function AiPanel({ ai, settings, pageSummary, hasSelection, onOpenSettings, draft }: AiPanelProps) {
+  const [comparing, setComparing] = useState<number | null>(null);
   const [text, setText] = useState("");
   const [images, setImages] = useState<string[]>([]);
   const [imageNote, setImageNote] = useState("");
@@ -93,7 +95,7 @@ export function AiPanel({ ai, settings, pageSummary, hasSelection, onOpenSetting
       </div>
       <div className="aistat">
         <span className={`dot${ai.busy ? " busy" : ready ? "" : " off"}`} />
-        {ai.checking ? "Checking the result…" : ai.busy ? "Thinking…" : ready ? `Ready · reads this page (${pageSummary})` : "Add an endpoint to start"}
+        {ai.checking ? "Checking the result…" : ai.tool ? "Diagram tool · " + ai.tool + "…" : ai.busy ? "Thinking…" : ready ? `Ready · reads this page (${pageSummary})` : "Add an endpoint to start"}
       </div>
       <div className="aibody" ref={bodyRef}>
         {!ready && (
@@ -117,11 +119,16 @@ export function AiPanel({ ai, settings, pageSummary, hasSelection, onOpenSetting
               </div>
             )}
             <div className={`msg ${m.role === "user" ? "u" : m.role === "error" ? "e" : "a"}`}>{m.text}</div>
+            {!!m.tools?.length && <small className="muted">Diagram tools · {m.tools.join(" → ")}</small>}
+            {m.id === comparing && m.proposal?.preview && (
+              <AiCompare full={m.proposal.preview} onClose={() => setComparing(null)}
+                onApply={(selection) => { setComparing(null); ai.apply(m.id, selection); }} />
+            )}
             {m.proposal && (
               <div className={`plan ${m.proposal.state}`}>
                 <h5>
                   <span>
-                    {m.proposal.state === "applied" ? "Applied changes" : m.proposal.state === "discarded" ? "Discarded changes" : m.proposal.followUp ? "Suggested fix" : "Proposed changes"} · {m.proposal.changes.length}
+                    {m.proposal.state === "applied" ? (m.proposal.partial ? "Applied selection" : "Applied changes") : m.proposal.state === "discarded" ? "Discarded changes" : m.proposal.followUp ? "Suggested fix" : "Proposed changes"} · {m.proposal.changes.length}
                   </span>
                 </h5>
                 {m.proposal.changes.map((c, i) => (
@@ -143,6 +150,7 @@ export function AiPanel({ ai, settings, pageSummary, hasSelection, onOpenSetting
                 ))}
                 {m.proposal.state === "pending" && (
                   <div className="acts">
+                    <button type="button" className="btn line" onClick={() => setComparing(m.id)}>Preview</button>
                     <button type="button" className="btn ai" onClick={() => ai.apply(m.id)}>
                       {m.proposal.skipped.length ? "Apply available changes" : "Apply all"}
                     </button>
@@ -236,7 +244,7 @@ export function AiPanel({ ai, settings, pageSummary, hasSelection, onOpenSetting
             </button>
           )}
         </div>
-        <div className="row2">{settings.askFirst ? "Changes wait for your Apply." : "Changes are applied right away; Undo takes them back."}</div>
+        <div className="row2">{settings.askFirst ? "Changes wait for your Apply." : "Routine edits apply automatically. Warnings wait for review."}</div>
       </div>
     </div>
   );

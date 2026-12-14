@@ -35,7 +35,7 @@ export function simulate(before: DiagramPage, reply: AiReply, lookup: ShapeLooku
     if (outside) risks.push("Changes " + outside + " existing items outside the selection.");
     if (far) risks.push("Moves " + far + " shapes more than a third of the page diagonal.");
   }
-  return { ...result, before, skipped, layout, risks };
+  return { ...result, before, skipped, layout, risks, selected };
 }
 
 export type Preview = ReturnType<typeof simulate>;
@@ -84,4 +84,30 @@ export function approvedPage(current: DiagramPage | undefined, preview: Preview,
   const resolved = new Set(commentIds);
   return { ...after, comments: after.comments.map((c) => resolved.has(c.id) && c.kind === "ai"
     ? { ...c, resolved: true, reply: "Applied by the AI agent" } : c) };
+}
+
+/** Re-run only selected operations against the same immutable input. Refuse
+ * missing aliases even where normal placement could fall back to a default. */
+export function selectEdits(full: Preview, excluded: ReadonlySet<number>, lookup: ShapeLookup): Preview {
+  if (!excluded.size) return full;
+  const operations = full.changedOperations.filter((_, index) => !excluded.has(index));
+  const missing = new Set<string>();
+  full.changedOperations.forEach((op, index) => {
+    if (excluded.has(index) && (op.op === "add_node" || op.op === "insert" || op.op === "add_edge") && op.id) missing.add(op.id);
+  });
+  const result = simulate(full.before, { reply: "", operations }, lookup, full.selected);
+  for (const op of operations) {
+    const refs = op.op === "move" ? op.items.map((item) => item.id)
+      : "ids" in op ? op.ids ?? []
+      : op.op === "add_node" ? [op.near, op.inside]
+      : op.op === "insert" ? [op.from, op.to, op.edge]
+      : op.op === "add_edge" ? [op.from, op.to]
+      : op.op === "update_edge" ? [op.id, op.from, op.to]
+      : "id" in op ? [op.id] : [];
+    if (refs.some((id) => id && missing.has(id))) {
+      result.skipped.push("Include the earlier change that creates the referenced item.");
+      break;
+    }
+  }
+  return result;
 }
