@@ -55,7 +55,7 @@ export const DEFAULT_SETTINGS: AiSettings = {
   apiKey: "",
   model: "",
   temperature: 0.2,
-  maxTokens: 4096,
+  maxTokens: 0,
   askFirst: true,
   useRelay: false,
   selfCheck: true,
