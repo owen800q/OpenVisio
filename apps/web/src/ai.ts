@@ -91,18 +91,21 @@ export function isConfigured(settings: AiSettings): boolean {
 
 /** What this OpenVisio server offers for AI, if the app is served by one. */
 export interface ServerAi {
+  /** False when the server limits AI to other client addresses; the app then hides AI. */
+  allowed: boolean;
   relay: boolean;
   hasKey: boolean;
   model: string | null;
 }
 
 export async function fetchServerAi(): Promise<ServerAi> {
-  const none: ServerAi = { relay: false, hasKey: false, model: null };
+  // Served without an OpenVisio server (or by an older one): nothing limits AI.
+  const none: ServerAi = { allowed: true, relay: false, hasKey: false, model: null };
   try {
     const response = await fetch("./api/ai", { headers: { Accept: "application/json" } });
     if (!response.ok || !(response.headers.get("content-type") ?? "").includes("json")) return none;
     const data = (await response.json()) as Partial<ServerAi>;
-    return { relay: data.relay === true, hasKey: data.hasKey === true, model: typeof data.model === "string" ? data.model : null };
+    return { allowed: data.allowed !== false, relay: data.relay === true, hasKey: data.hasKey === true, model: typeof data.model === "string" ? data.model : null };
   } catch {
     return none;
   }

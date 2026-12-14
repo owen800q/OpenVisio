@@ -87,6 +87,7 @@ Copy `target/release/openvisio` (`openvisio.exe` on Windows) to any machine; it 
 | `--ai-url` | `OPENVISIO_AI_URL` | off | Base URL of an OpenAI-compatible API. Turns on the AI relay (see below). |
 | | `OPENVISIO_AI_KEY` | none | API key the relay adds to every request. |
 | `--ai-model` | `OPENVISIO_AI_MODEL` | none | Model the app suggests when it uses the relay. |
+| `--ai-client` | `OPENVISIO_AI_CLIENT` | everyone | Only this client IP may use AI features. Repeat it or separate addresses with commas to allow several (see below). |
 
 The editor has no login. Anyone who can reach the port can use the app. Restrict access to trusted users. MCP access requires a separate pairing.
 
@@ -166,6 +167,14 @@ OPENVISIO_AI_KEY=sk-... ./openvisio --ai-url https://api.example.com/v1 --ai-mod
 ```
 
 The relay only ever talks to the one address given at start-up. With `OPENVISIO_AI_KEY` set, nobody needs a key of their own, and everyone who can reach the server can use that key through it, so only do this on a network you trust. Without it, each person's own key is passed along.
+
+**Limiting AI to one computer.** Give the server the address of the computer that may use AI:
+
+```sh
+./openvisio --ai-client 192.168.1.20
+```
+
+That browser gets the AI agent, the AI relay and **Connect to Claude Code** as usual. Every other visitor sees no AI at all: no AI agent button, tab, quick actions or settings, and comments are plain notes. The server also refuses the AI relay and the Claude Code endpoints to them, so the server's key cannot be used from elsewhere. The address is the one the server sees, so behind a reverse proxy it is the proxy's address. Without `--ai-client`, AI is available to everyone as before.
 
 ## Develop
 
