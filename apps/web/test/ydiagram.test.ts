@@ -121,4 +121,52 @@ describe("shared drawing document", () => {
     expect(nodes.find((n) => n.id === "a")!.x).toBe(0);
     expect(nodes.find((n) => n.id === "b")!.x).toBe(900);
   });
+
+  it("completes a shape that an undone delete brought back without some fields", () => {
+    // One person recolours a shape while the other deletes it; the second then
+    // undoes the delete. Yjs restores the shape without the changed fields.
+    // Both browsers keep an undo history, as the editor does.
+    const { a, b, sync } = pair(onPage(sample(), () => []));
+    const local = Symbol("local");
+    const history = (doc: Y.Doc) => new Y.UndoManager([doc.getMap("pages"), doc.getArray("pageOrder")], { trackedOrigins: new Set([local]), captureTimeout: 0 });
+    history(a);
+    const undo = history(b);
+    const change = (doc: Y.Doc, f: (d: Diagram) => Diagram) => {
+      const base = readDiagram(doc);
+      writeDiagram(doc, base, f(base), local);
+    };
+    change(a, (d) => onPage(d, () => [node("a", 40)]));
+    sync();
+    undo.clear();
+    change(a, (d) => onPage(d, (ns) => ns.map((n) => ({ ...n, x: 300, text: "new", style: { ...n.style, fill: "#fadcdc" } }))));
+    change(b, (d) => onPage(d, () => []));
+    sync();
+    undo.undo();
+    sync();
+    for (const doc of [a, b]) {
+      const node = readDiagram(doc).pages[0]!.nodes.find((n) => n.id === "a")!;
+      expect(node.style).toEqual(expect.objectContaining({ fontSize: DEFAULT_STYLE.fontSize }));
+      expect(typeof node.text).toBe("string");
+      expect(Number.isFinite(node.x)).toBe(true);
+    }
+  });
+
+  it("leaves out a connector that lost an end and completes other fields", () => {
+    const doc = new Y.Doc();
+    const d = sample();
+    Y.applyUpdate(doc, encodeDiagram(d, "x"));
+    const page = doc.getMap<Y.Map<unknown>>("pages").get(d.pages[0]!.id)!;
+    const edges = page.get("edges") as Y.Map<Y.Map<unknown>>;
+    const nodes = page.get("nodes") as Y.Map<Y.Map<unknown>>;
+    const broken = new Y.Map<unknown>();
+    edges.set("e2", broken);
+    broken.set("from", { node: "a" });
+    nodes.get("b")!.delete("w");
+    nodes.get("b")!.set("x", "oops");
+    const read = readDiagram(doc).pages[0]!;
+    expect(read.edges.map((e) => e.id)).toEqual(["e1"]);
+    const b = read.nodes.find((n) => n.id === "b")!;
+    expect(b.w).toBeGreaterThan(0);
+    expect(b.x).toBe(0);
+  });
 });

@@ -23,7 +23,8 @@
  * `readDiagram` turns the document back into a diagram.
  */
 import * as Y from "yjs";
-import type { Diagram, DiagramComment, DiagramEdge, DiagramNode, DiagramPage } from "@openvisio/core";
+import { DEFAULT_EDGE, DEFAULT_STYLE } from "@openvisio/core";
+import type { Diagram, DiagramComment, DiagramEdge, DiagramNode, DiagramPage, EdgeEnd } from "@openvisio/core";
 
 type Item = { id: string };
 
@@ -73,10 +74,90 @@ function keepList<T>(old: readonly T[] | undefined, fresh: T[]): T[] {
   return old && old.length === fresh.length && old.every((item, i) => item === fresh[i]) ? (old as T[]) : fresh;
 }
 
-function readFields<T>(map: Y.Map<unknown>): T {
+function readFields(map: Y.Map<unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const [key, value] of map.entries()) out[key] = value;
-  return out as T;
+  return out;
+}
+
+/*
+ * The document can hold a shape that lacks some of its fields. When one
+ * person changes a shape while another deletes it, and the second then undoes
+ * the delete, Yjs brings the shape back without the fields the first person
+ * changed: their new values lived in the deleted copy. Other browsers, older
+ * versions and bugs can also write odd values. The editor expects complete
+ * shapes, so every item is completed here, and an item that cannot be made
+ * sense of is left out, rather than letting one bad shape stop the page.
+ */
+
+const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+const num = (v: unknown, fallback: number): number => (typeof v === "number" && Number.isFinite(v) ? v : fallback);
+const size = (v: unknown, fallback: number): number => (typeof v === "number" && Number.isFinite(v) && v > 0 ? v : fallback);
+const str = (v: unknown, fallback: string): string => (typeof v === "string" ? v : fallback);
+const bool = (v: unknown, fallback: boolean): boolean => (typeof v === "boolean" ? v : fallback);
+
+function fixNode(id: string, raw: Record<string, unknown>): DiagramNode {
+  const node = {
+    ...raw,
+    id,
+    type: str(raw.type, "rectangle"),
+    name: str(raw.name, ""),
+    x: num(raw.x, 0),
+    y: num(raw.y, 0),
+    w: size(raw.w, 120),
+    h: size(raw.h, 60),
+    angle: num(raw.angle, 0),
+    text: str(raw.text, ""),
+    style: { ...DEFAULT_STYLE, ...(isObject(raw.style) ? raw.style : {}) },
+  } as DiagramNode & Record<string, unknown>;
+  if (node.image !== undefined && !(isObject(node.image) && typeof node.image.dataUrl === "string")) delete node.image;
+  if (node.path !== undefined && !Array.isArray(node.path)) delete node.path;
+  if (node.runs !== undefined && !Array.isArray(node.runs)) delete node.runs;
+  return node;
+}
+
+function fixEnd(v: unknown): EdgeEnd | undefined {
+  if (!isObject(v)) return undefined;
+  if (typeof v.node === "string") return { node: v.node };
+  if (typeof v.x === "number" && typeof v.y === "number" && Number.isFinite(v.x) && Number.isFinite(v.y)) return { x: v.x, y: v.y };
+  return undefined;
+}
+
+/** A connector that has lost an end cannot be drawn, so it is left out. */
+function fixEdge(id: string, raw: Record<string, unknown>): DiagramEdge | undefined {
+  const from = fixEnd(raw.from);
+  const to = fixEnd(raw.to);
+  if (!from || !to) return undefined;
+  return {
+    ...raw,
+    id,
+    from,
+    to,
+    routing: raw.routing === "straight" ? "straight" : "orthogonal",
+    text: str(raw.text, DEFAULT_EDGE.text),
+    stroke: str(raw.stroke, DEFAULT_EDGE.stroke),
+    strokeWidth: num(raw.strokeWidth, DEFAULT_EDGE.strokeWidth),
+    dash: raw.dash === "dashed" || raw.dash === "dotted" ? raw.dash : "solid",
+    startArrow: bool(raw.startArrow, DEFAULT_EDGE.startArrow),
+    endArrow: bool(raw.endArrow, DEFAULT_EDGE.endArrow),
+  };
+}
+
+function fixComment(id: string, raw: Record<string, unknown>): DiagramComment {
+  const comment: DiagramComment = {
+    ...raw,
+    id,
+    n: num(raw.n, 0),
+    kind: raw.kind === "ai" ? "ai" : "note",
+    text: str(raw.text, ""),
+    x: num(raw.x, 0),
+    y: num(raw.y, 0),
+    resolved: bool(raw.resolved, false),
+    created: num(raw.created, 0),
+  };
+  if (comment.target !== undefined && typeof comment.target !== "string") delete comment.target;
+  if (comment.reply !== undefined && typeof comment.reply !== "string") delete comment.reply;
+  return comment;
 }
 
 /**
@@ -196,7 +277,12 @@ export function readDiagram(doc: Y.Doc, previous?: Diagram): Diagram {
     const page = pages.get(id);
     if (!(page instanceof Y.Map)) continue;
     const old = oldPages.get(id);
-    const readItems = <T extends Item>(mapKey: string, orderKey: string | null, oldItems: readonly T[] | undefined): T[] => {
+    const readItems = <T extends Item>(
+      mapKey: string,
+      orderKey: string | null,
+      oldItems: readonly T[] | undefined,
+      fix: (id: string, raw: Record<string, unknown>) => T | undefined,
+    ): T[] => {
       const items = page.get(mapKey);
       if (!(items instanceof Y.Map)) return [];
       const order = orderKey ? page.get(orderKey) : undefined;
@@ -205,22 +291,23 @@ export function readDiagram(doc: Y.Doc, previous?: Diagram): Diagram {
       return ids.flatMap((itemId) => {
         const map = items.get(itemId);
         if (!(map instanceof Y.Map)) return [];
-        const fresh = readFields<T>(map as Y.Map<unknown>);
+        const fresh = fix(itemId, readFields(map as Y.Map<unknown>));
+        if (!fresh) return [];
         const prior = reuse.get(itemId);
         return [prior && same(prior, fresh) ? prior : fresh];
       });
     };
-    const nodes = keepList(old?.nodes, readItems<DiagramNode>("nodes", "nodeOrder", old?.nodes));
-    const edges = keepList(old?.edges, readItems<DiagramEdge>("edges", "edgeOrder", old?.edges));
+    const nodes = keepList(old?.nodes, readItems<DiagramNode>("nodes", "nodeOrder", old?.nodes, fixNode));
+    const edges = keepList(old?.edges, readItems<DiagramEdge>("edges", "edgeOrder", old?.edges, fixEdge));
     const comments = keepList(
       old?.comments,
-      readItems<DiagramComment>("comments", null, old?.comments).sort((a, b) => a.n - b.n || a.created - b.created),
+      readItems<DiagramComment>("comments", null, old?.comments, fixComment).sort((a, b) => a.n - b.n || a.created - b.created),
     );
     const next: DiagramPage = {
       id,
-      name: String(page.get("name") ?? ""),
-      width: Number(page.get("width") ?? 1123),
-      height: Number(page.get("height") ?? 794),
+      name: str(page.get("name"), ""),
+      width: size(page.get("width"), 1123),
+      height: size(page.get("height"), 794),
       nodes,
       edges,
     };
