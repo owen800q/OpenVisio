@@ -18,6 +18,34 @@ function Dialog({ children, close }: { children: ReactNode; close(): void }) {
   </dialog>;
 }
 
+// The pairing outlives the drawing, so the registered Claude Code server keeps working
+// after opening another diagram or reloading. The workspace key stays per tab.
+const PAIRING = "openvisio.mcp";
+
+function loadPairing(): Options | undefined {
+  try {
+    const p = JSON.parse(localStorage.getItem(PAIRING) ?? "null") as Partial<Options> | null;
+    if (!p || !/^[0-9a-f]{64}$/.test(p.token ?? "") || !/^[0-9a-f]{32}$/.test(p.folder ?? "")
+      || !(p.access === "read" || p.access === "review" || p.access === "auto")) return undefined;
+    const workspaceKey = p.access === "read" ? "" : sessionStorage.getItem(PAIRING + ".key") ?? "";
+    return { token: p.token!, folder: p.folder!, access: p.access, workspaceKey };
+  } catch { return undefined; }
+}
+
+function savePairing(options?: Options) {
+  try {
+    if (!options) {
+      localStorage.removeItem(PAIRING);
+      sessionStorage.removeItem(PAIRING + ".key");
+      return;
+    }
+    const { token, folder, access, workspaceKey } = options;
+    localStorage.setItem(PAIRING, JSON.stringify({ token, folder, access }));
+    if (workspaceKey) sessionStorage.setItem(PAIRING + ".key", workspaceKey);
+    else sessionStorage.removeItem(PAIRING + ".key");
+  } catch { /* Storage blocked: the pairing lasts for this drawing only. */ }
+}
+
 interface Props {
   editor: Editor;
   fileName: string;
@@ -29,7 +57,7 @@ interface Props {
 
 export function ClaudeCode({ editor, fileName, open, show, busy, notice }: Props) {
   const [config, setConfig] = useState<{ enabled: boolean; workspace: boolean }>();
-  const [options, setOptions] = useState<Options>();
+  const [options, setOptions] = useState<Options | undefined>(loadPairing);
   const [access, setAccess] = useState<Access>("review");
   const [status, setStatus] = useState("Connecting");
   const [key, setKey] = useState("");
@@ -95,12 +123,14 @@ export function ClaudeCode({ editor, fileName, open, show, busy, notice }: Props
           </>}
           <div className="mcp-actions"><button className="btn ai" onClick={() => {
             setStatus("Connecting"); setSaved("");
-            setOptions({ token: secret(), folder: secret(16), access, workspaceKey: access === "read" ? "" : key.trim() });
+            const next = { token: secret(), folder: secret(16), access, workspaceKey: access === "read" ? "" : key.trim() };
+            savePairing(next);
+            setOptions(next);
             setKey("");
           }}>Connect this drawing</button></div>
         </> : <>
           <p><b>{status}</b> · {mode[options.access]}</p>
-          <p>Run the pairing command in your project terminal, then start Claude Code and check <code>/mcp</code>. Anyone with the command has this access until you disconnect.</p>
+          <p>Run the pairing command in your project terminal, then start Claude Code and check <code>/mcp</code>. The pairing carries over to other drawings you open in this browser, so you run the command once. Anyone with the command has this access until you disconnect.</p>
           {reveal && <textarea className="f" aria-label="Pairing command" readOnly value={command} onFocus={(e) => e.target.select()} />}
           <div className="mcp-actions">
             <button className="btn ai" disabled={status !== "Connected"} onClick={async () => {
@@ -112,7 +142,7 @@ export function ClaudeCode({ editor, fileName, open, show, busy, notice }: Props
           <p>To remove the entry after disconnecting, run <code>claude mcp remove openvisio-{options.folder.slice(0, 6)}</code>.</p>
           {options.workspaceKey && <p className="mcp-file">Workspace · {saved || "Saving…"}</p>}
           <div className="mcp-actions">
-            <button className="btn line" onClick={() => { setOptions(undefined); close(); }}>Disconnect</button>
+            <button className="btn line" onClick={() => { savePairing(undefined); setOptions(undefined); close(); }}>Disconnect</button>
             <button className="btn ai" onClick={close}>Done</button>
           </div>
         </>}

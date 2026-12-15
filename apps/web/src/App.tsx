@@ -58,7 +58,7 @@ export function App() {
   const editor = useEditor();
   const { page, selection } = editor;
   const [fileName, setFileName] = useState(NEW_NAME);
-  const [tool, setTool] = useState<Tool>("select");
+  const [tool, setTool] = useState<Tool>("pan");
   const [view, setViewState] = useState<View>({ zoom: 1, x: 40, y: 40 });
   const [showGrid, setShowGrid] = useState(true);
   const [edgeDefaults, setEdgeDefaults] = useState<EdgeDefaults>({ routing: "orthogonal", dash: "solid", endArrow: true });
