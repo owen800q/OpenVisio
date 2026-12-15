@@ -4,7 +4,7 @@ import { editGroup, recentGroups, type EditGroup } from "./agentMemory.js";
 import { runTools, TOOL_PROMPT } from "./agentTools.js";
 import { flushSync } from "react-dom";
 import { addressedComments, approvedPage, betterRepair, needsReview, simulate, type Preview } from "./aiPreview.js";
-import { describePage, parseAiReply, repairRequest, reviewRequest, systemPrompt, type AiChange, type AiOperation, type AiReply, type DiagramPage, type ShapeLookup } from "@openvisio/core";
+import { describePage, followWaypoints, parseAiReply, repairRequest, reviewRequest, systemPrompt, type AiChange, type AiOperation, type AiReply, type DiagramPage, type ShapeLookup } from "@openvisio/core";
 import { AiError, chat, type AiSettings, type ChatMessage } from "./ai.js";
 import { AI_CATALOGUE, findAiShape } from "./shapes.js";
 import type { Editor } from "./store.js";
@@ -169,8 +169,9 @@ export function useAi(editor: Editor, settings: AiSettings, readOnly = false) {
     const preview = proposal.preview;
     if (readOnly || !preview) return;
     const before = ed.diagram.pages.find((p) => p.id === proposal.pageId);
-    const after = approvedPage(before, preview, proposal.commentIds);
-    if (!before || !after) return;
+    const approved = approvedPage(before, preview, proposal.commentIds);
+    if (!before || !approved) return;
+    const after = followWaypoints(before, approved);
     flushSync(() => ed.changeDiagram((diagram) => {
       if (!diagram.pages.includes(before)) return diagram;
       return { ...diagram, pages: diagram.pages.map((p) => p === before ? after : p) };

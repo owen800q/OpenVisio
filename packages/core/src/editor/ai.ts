@@ -809,7 +809,7 @@ export function applyOperations(
     const next: DiagramEdge = { ...edge };
     if (look.text !== undefined && look.text !== edge.text) (next.text = look.text), what.push(`label to ${quote(look.text)}`);
     if (look.dash && look.dash !== edge.dash) (next.dash = look.dash), what.push(look.dash);
-    if (look.routing && look.routing !== edge.routing) (next.routing = look.routing), what.push(look.routing);
+    if (look.routing && look.routing !== edge.routing) (next.routing = look.routing), delete next.waypoints, what.push(look.routing);
     if (look.stroke && look.stroke !== "none" && look.stroke !== edge.stroke) (next.stroke = look.stroke), what.push("colour");
     if (look.line_width !== undefined && look.line_width !== edge.strokeWidth) (next.strokeWidth = look.line_width), what.push("line width");
     if (look.arrows) {

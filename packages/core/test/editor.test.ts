@@ -1,5 +1,6 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { strFromU8, strToU8, unzipSync, zipSync } from "fflate";
 import { describe, expect, it } from "vitest";
 import {
   DEFAULT_EDGE,
@@ -7,6 +8,8 @@ import {
   borderPoint,
   createDiagram,
   duplicateItems,
+  edgeLabel,
+  followWaypoints,
   importVsdx,
   openVsdx,
   removeItems,
@@ -162,5 +165,118 @@ describe("importVsdx on Visio files", () => {
     const edges = diagram.pages.flatMap((p) => p.edges);
     expect(edges.length).toBeGreaterThan(0);
     expect(edges.some((e) => "node" in e.from && "node" in e.to)).toBe(true);
+  });
+});
+
+describe("importVsdx keeps Visio's layout", () => {
+  const cells = (values: Record<string, number | string>) =>
+    Object.entries(values)
+      .map(([n, v]) => `<Cell N='${n}' V='${v}'/>`)
+      .join("");
+  const geometry = (points: [number, number][]) =>
+    `<Section N='Geometry' IX='0'>${points
+      .map(([x, y], i) => `<Row T='${i === 0 ? "MoveTo" : "LineTo"}' IX='${i + 1}'>${cells({ X: x, Y: y })}</Row>`)
+      .join("")}</Section>`;
+  const square = geometry([[0, 0], [1, 0], [1, 1], [0, 1], [0, 0]]);
+  const box = (id: number, pinX: number, pinY: number) =>
+    `<Shape ID='${id}' NameU='Box.${id}' Type='Shape'>${cells({ PinX: pinX, PinY: pinY, Width: 1, Height: 1 })}${square}</Shape>`;
+  // Page height is A4 landscape: 794 px, so a page inch y maps to (794 / 96 - y) * 96 px.
+  const shapes =
+    // An icon group with no outline of its own and its caption under it.
+    `<Shape ID='1' NameU='Icon' Type='Group'>${cells({ PinX: 2, PinY: 5, Width: 1, Height: 1, TxtPinX: 0.5, TxtPinY: -0.25, TxtWidth: 1.5, TxtHeight: 0.3 })}` +
+    `<Text>Server A</Text><Shapes>${box(2, 0.5, 0.5)}</Shapes></Shape>` +
+    box(3, 6, 3) +
+    // A straight diagonal connector with an 8 pt label above its middle.
+    `<Shape ID='4' NameU='Dynamic connector' Type='Shape'>${cells({
+      PinX: 4,
+      PinY: 4,
+      Width: 3,
+      Height: 2,
+      BeginX: 2.5,
+      BeginY: 5,
+      EndX: 5.5,
+      EndY: 3,
+      ObjType: 2,
+      ShapeRouteStyle: 16,
+      TxtPinX: 1.5,
+      TxtPinY: 1.25,
+      TxtWidth: 0.5,
+      TxtHeight: 0.2,
+    })}<Section N='Character'><Row IX='0'>${cells({ Size: 8 / 72 })}</Row></Section>${geometry([[0, 2], [3, 0]])}<Text>443</Text></Shape>` +
+    // A free connector with two saved bends.
+    `<Shape ID='5' NameU='Dynamic connector.5' Type='Shape'>${cells({ PinX: 9, PinY: 2, Width: 2, Height: 2, BeginX: 8, BeginY: 1, EndX: 10, EndY: 3, ObjType: 2 })}` +
+    `${geometry([[0, 0], [1, 0], [1, 2], [2, 2]])}</Shape>`;
+  const connects = `<Connects><Connect FromSheet='4' FromCell='BeginX' ToSheet='1'/><Connect FromSheet='4' FromCell='EndX' ToSheet='3'/></Connects>`;
+
+  function visioFile(): Uint8Array {
+    const files = unzipSync(writeVsdx(createDiagram()));
+    const page = strFromU8(files["visio/pages/page1.xml"]!);
+    files["visio/pages/page1.xml"] = strToU8(page.replace(/(<PageContents[^>]*>)[\s\S]*(<\/PageContents>)/, `$1<Shapes>${shapes}</Shapes>${connects}$2`));
+    return zipSync(files);
+  }
+  const px = (inches: number) => inches * 96;
+  const pageY = (inches: number) => 794 - inches * 96;
+
+  it("puts a caption where Visio's text block is and keeps glue on the icon", () => {
+    const page = importVsdx(openVsdx(visioFile())).pages[0]!;
+    const icon = page.nodes.find((n) => n.name === "Box" && Math.abs(n.x - px(1.5)) < 0.5)!;
+    expect(icon.text).toBe("");
+    const caption = page.nodes.find((n) => n.text === "Server A")!;
+    expect(caption.type).toBe("text");
+    expect(caption.x + caption.w / 2).toBeCloseTo(px(2), 1);
+    expect(caption.y + caption.h / 2).toBeCloseTo(pageY(4.25), 1);
+    expect(caption.w).toBeCloseTo(px(1.5), 1);
+    const diagonal = page.edges.find((e) => e.text === "443")!;
+    expect(diagonal.from).toMatchObject({ node: icon.id });
+  });
+
+  it("keeps a saved straight connector straight and its label's size and place", () => {
+    const page = importVsdx(openVsdx(visioFile())).pages[0]!;
+    const edge = page.edges.find((e) => e.text === "443")!;
+    expect(edge.routing).toBe("straight");
+    expect(edge.waypoints).toBeUndefined();
+    expect(edge.fontSize).toBeCloseTo((8 / 72) * 96, 1);
+    const route = routeEdge(edge, new Map(page.nodes.map((n) => [n.id, n])))!;
+    // Both ends stay where Visio glued them.
+    expect(route).toHaveLength(2);
+    expect(route[0]![0]).toBeCloseTo(px(2.5), 1);
+    expect(route[0]![1]).toBeCloseTo(pageY(5), 1);
+    expect(route[1]![0]).toBeCloseTo(px(5.5), 1);
+    expect(route[1]![1]).toBeCloseTo(pageY(3), 1);
+    const label = edgeLabel(edge, route);
+    expect(label.x).toBeCloseTo(px(4), 0);
+    expect(label.y).toBeCloseTo(pageY(4.25), 0);
+  });
+
+  it("keeps saved bends, also through a save and a new import", () => {
+    const diagram = importVsdx(openVsdx(visioFile()));
+    for (const page of [diagram.pages[0]!, importVsdx(openVsdx(writeVsdx(diagram))).pages[0]!]) {
+      const bent = page.edges.find((e) => e.text === "")!;
+      expect(bent.routing).toBe("orthogonal");
+      expect(bent.waypoints).toEqual([
+        { x: px(9), y: pageY(1) },
+        { x: px(9), y: pageY(3) },
+      ]);
+      expect(routeEdge(bent, new Map())).toEqual([
+        [px(8), pageY(1)],
+        [px(9), pageY(1)],
+        [px(9), pageY(3)],
+        [px(10), pageY(3)],
+      ]);
+      const labelled = page.edges.find((e) => e.text === "443")!;
+      expect(labelled.fontSize).toBeCloseTo((8 / 72) * 96, 1);
+      expect(labelled.labelOffset).toBeDefined();
+      expect(labelled.from).toMatchObject({ at: { x: 1, y: 0.5 } });
+    }
+  });
+
+  it("moves bend points with their connector, and drops them when the ends move apart", () => {
+    const page = sample().pages[0]!;
+    page.edges[0] = { ...page.edges[0]!, waypoints: [{ x: 300, y: 130 }, { x: 300, y: 330 }] };
+    const moveBoth = { ...page, nodes: page.nodes.map((n) => ({ ...n, x: n.x + 10, y: n.y + 5 })) };
+    expect(followWaypoints(page, moveBoth).edges[0]!.waypoints).toEqual([{ x: 310, y: 135 }, { x: 310, y: 335 }]);
+    const moveOne = { ...page, nodes: page.nodes.map((n) => (n.id === "a" ? { ...n, x: n.x + 10 } : n)) };
+    expect(followWaypoints(page, moveOne).edges[0]!.waypoints).toBeUndefined();
+    expect(followWaypoints(page, page)).toBe(page);
   });
 });

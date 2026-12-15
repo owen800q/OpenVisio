@@ -18,6 +18,7 @@ import { GEOMETRIES } from "./library.js";
 import {
   DEFAULT_EDGE,
   DEFAULT_STYLE,
+  EDGE_LABEL_SIZE,
   PX_PER_INCH,
   createDiagram,
   newId,
@@ -32,6 +33,7 @@ import {
   type NodeStyle,
   type TextRunStyle,
 } from "./model.js";
+import { edgeLabel, routeEdge, toLocal } from "./routing.js";
 
 const IMAGE_TYPES: Record<string, string> = {
   png: "image/png",
@@ -93,6 +95,10 @@ interface PageContext {
   connectors: { rs: ResolvedShape; parent: Matrix }[];
   usedIds: Set<string>;
   imageTargets: Map<string, string>;
+  /** Edge id to where Visio put the centre of its label on the page. */
+  labels: Map<string, [number, number]>;
+  /** Every node by id, once all shapes are visited. */
+  nodeById: Map<string, DiagramNode>;
 }
 
 /** The id the shape had in OpenVisio, when it is still free; a new one otherwise. */
@@ -242,18 +248,44 @@ function imageDataUrl(ctx: PageContext, rs: ResolvedShape): string | undefined {
   return bytes && mime ? `data:${mime};base64,${base64(bytes)}` : undefined;
 }
 
-function visit(ctx: PageContext, rs: ResolvedShape, parent: Matrix): void {
-  const { shape } = rs;
-  if (shape.type === "Guide") return;
-  const savedType = userValue(shape, "OpenVisioType");
-  if (savedType === "connector" || (savedType === undefined && rs.cell("BeginX") && rs.cell("EndX"))) {
-    ctx.connectors.push({ rs, parent });
-    return;
-  }
+/** The editor's box for a Visio box of `width` by `height` placed by `m`. */
+function boxOf(m: Matrix, width: number, height: number) {
+  const [ox, oy] = apply(m, 0, 0);
+  const [ax, ay] = apply(m, 1, 0);
+  const [bx, by] = apply(m, 0, 1);
+  const ux: [number, number] = [ax - ox, ay - oy];
+  const uy: [number, number] = [bx - ox, by - oy];
+  const w = Math.max(1, width * Math.hypot(ux[0], ux[1]));
+  const h = Math.max(1, height * Math.hypot(uy[0], uy[1]));
+  const [cx, cy] = apply(m, width / 2, height / 2);
+  let angle = (Math.atan2(ux[1], ux[0]) * 180) / Math.PI;
+  if (Math.abs(angle) < 0.01) angle = 0;
+  // With the page's y flip an unmirrored shape has a negative determinant.
+  const mirrored = ux[0] * uy[1] - ux[1] * uy[0] > 0;
+  return { x: round(cx - w / 2), y: round(cy - h / 2), w: round(w), h: round(h), angle: round(angle), mirrored };
+}
 
+/** Where the shape's text block sits in the shape's own coordinates, and its size. */
+function textBlock(rs: ResolvedShape, width: number, height: number): { m: Matrix; w: number; h: number } {
+  const w = rs.number("TxtWidth", width);
+  const h = rs.number("TxtHeight", height);
+  const m = placement(
+    rs.number("TxtPinX", width / 2),
+    rs.number("TxtPinY", height / 2),
+    rs.number("TxtAngle", 0),
+    false,
+    false,
+    rs.number("TxtLocPinX", w / 2),
+    rs.number("TxtLocPinY", h / 2),
+  );
+  return { m, w, h };
+}
+
+/** Matrix from the shape's own coordinates to the page. */
+function shapeMatrix(rs: ResolvedShape, parent: Matrix): Matrix {
   const width = rs.number("Width", 0);
   const height = rs.number("Height", 0);
-  const m = multiply(
+  return multiply(
     parent,
     placement(
       rs.number("PinX", 0),
@@ -265,32 +297,34 @@ function visit(ctx: PageContext, rs: ResolvedShape, parent: Matrix): void {
       rs.number("LocPinY", height / 2),
     ),
   );
+}
 
-  const [ox, oy] = apply(m, 0, 0);
-  const [ax, ay] = apply(m, 1, 0);
-  const [bx, by] = apply(m, 0, 1);
-  const ux: [number, number] = [ax - ox, ay - oy];
-  const uy: [number, number] = [bx - ox, by - oy];
-  // With the page's y flip an unmirrored shape has a negative determinant.
-  const mirrored = ux[0] * uy[1] - ux[1] * uy[0] > 0;
-  const w = Math.max(1, width * Math.hypot(ux[0], ux[1]));
-  const h = Math.max(1, height * Math.hypot(uy[0], uy[1]));
-  const [cx, cy] = apply(m, width / 2, height / 2);
-  let angle = (Math.atan2(ux[1], ux[0]) * 180) / Math.PI;
-  if (Math.abs(angle) < 0.01) angle = 0;
+function visit(ctx: PageContext, rs: ResolvedShape, parent: Matrix): void {
+  const { shape } = rs;
+  if (shape.type === "Guide") return;
+  const savedType = userValue(shape, "OpenVisioType");
+  if (savedType === "connector" || (savedType === undefined && rs.cell("BeginX") && rs.cell("EndX"))) {
+    ctx.connectors.push({ rs, parent });
+    return;
+  }
 
-  const text = textOf(rs);
-  const format = textFormat(ctx, rs, text);
+  const width = rs.number("Width", 0);
+  const height = rs.number("Height", 0);
+  const m = shapeMatrix(rs, parent);
+  const { mirrored, ...box } = boxOf(m, width, height);
+  const allText = textOf(rs);
+  const format = textFormat(ctx, rs, allText);
+  // Text Visio places outside the shape, like a caption under an icon, becomes a node of its own.
+  const block = savedType === undefined && allText.trim() !== "" ? textBlock(rs, width, height) : undefined;
+  const [tcx, tcy] = block ? apply(block.m, block.w / 2, block.h / 2) : [width / 2, height / 2];
+  const outside = tcx < 0 || tcx > width || tcy < 0 || tcy > height;
+  const text = outside ? "" : allText;
   const base = {
     id: idOf(ctx, shape, "n"),
-    x: round(cx - w / 2),
-    y: round(cy - h / 2),
-    w: round(w),
-    h: round(h),
-    angle: round(angle),
+    ...box,
     text,
     style: styleOf(ctx, rs, format),
-    ...(format.runs ? { runs: format.runs } : {}),
+    ...(format.runs && !outside ? { runs: format.runs } : {}),
   };
   const savedName = userValue(shape, "OpenVisioName");
   const name = savedName ?? (shape.name ?? rs.master?.name ?? "Shape").replace(/\.\d+$/, "");
@@ -338,43 +372,111 @@ function visit(ctx: PageContext, rs: ResolvedShape, parent: Matrix): void {
   }
   const before = ctx.nodes.length;
   for (const sub of rs.children()) visit(ctx, sub, m);
-  // A group without a body of its own is stood for by its first part, so glue to the group survives.
-  const firstChild = ctx.nodes[before];
-  if (!node && firstChild) ctx.nodeByShape.set(shape.id, firstChild.id);
+  // A group without a body of its own is stood for by its largest part, so glue to the group survives.
+  const largest = ctx.nodes
+    .slice(before)
+    .filter((n) => n.type !== "text")
+    .reduce<DiagramNode | undefined>((a, b) => (a && a.w * a.h >= b.w * b.h ? a : b), undefined);
+  if (!node && largest) ctx.nodeByShape.set(shape.id, largest.id);
+  if (outside && block) {
+    const { mirrored: _mirrored, ...labelBox } = boxOf(multiply(m, block.m), block.w, block.h);
+    // Drawn in front of the group's parts, as Visio draws a group's text.
+    const label: DiagramNode = {
+      ...base,
+      ...labelBox,
+      id: node || largest ? newId("n") : base.id,
+      type: "text",
+      name: "Text",
+      text: allText,
+      ...(format.runs ? { runs: format.runs } : {}),
+    };
+    ctx.nodes.push(label);
+    if (!node && !largest) ctx.nodeByShape.set(shape.id, label.id);
+  }
 }
 
 function importConnector(ctx: PageContext, page: Page, rs: ResolvedShape, parent: Matrix): DiagramEdge {
   const { shape } = rs;
-  const point = (xName: string, yName: string): EdgeEnd => {
+  const point = (xName: string, yName: string): { x: number; y: number } => {
     const [x, y] = apply(parent, rs.number(xName, 0), rs.number(yName, 0));
     return { x: round(x), y: round(y) };
   };
-  const glued = (prefix: string): EdgeEnd | undefined => {
+  const savedRouting = userValue(shape, "OpenVisioRouting");
+  // What to take from the saved path: all of it for Visio connectors, what OpenVisio marked for its own.
+  const keep = savedRouting === undefined ? ["waypoints", "begin", "end"] : (userValue(shape, "OpenVisioKeep") ?? "").split(" ");
+  const glued = (prefix: string, xName: string, yName: string): EdgeEnd | undefined => {
     const connect = page.connects.find((c) => c.fromSheet === shape.id && c.fromCell.startsWith(prefix));
-    const node = connect ? ctx.nodeByShape.get(connect.toSheet) : undefined;
-    return node ? { node } : undefined;
+    const id = connect ? ctx.nodeByShape.get(connect.toSheet) : undefined;
+    const node = id ? ctx.nodeById.get(id) : undefined;
+    if (!id || !node) return undefined;
+    if (!keep.includes(prefix.toLowerCase())) return { node: id };
+    // The end stays on the point where it was saved, such as a connection point.
+    const p = point(xName, yName);
+    const [lx, ly] = toLocal(node, [p.x, p.y]);
+    const fraction = (v: number) => Math.round(v * 10000) / 10000;
+    return { node: id, at: { x: fraction(lx / node.w), y: fraction(ly / node.h) } };
   };
   const linePattern = rs.value("LinePattern") ?? "1";
-  const savedRouting = userValue(shape, "OpenVisioRouting");
-  const rows = rs.geometry().reduce((count, section) => count + section.rows.length, 0);
-  return {
+  const m = shapeMatrix(rs, parent);
+  // The path as saved, on the page. Visio's own drawing decides how the connector runs.
+  const path: [number, number][] = [];
+  for (const section of rs.geometry()) {
+    if (section.del) continue;
+    for (const row of section.rows) {
+      const x = Number(row.cells.get("X")?.v);
+      const y = Number(row.cells.get("Y")?.v);
+      if (!row.del && Number.isFinite(x) && Number.isFinite(y)) path.push(apply(m, x, y));
+    }
+  }
+  const bends = bendsOf(path);
+  const square = path.every((p, i) => i === 0 || Math.abs(p[0] - path[i - 1]![0]) < 0.5 || Math.abs(p[1] - path[i - 1]![1]) < 0.5);
+  const text = textOf(rs);
+  const edge: DiagramEdge = {
     ...DEFAULT_EDGE,
     id: idOf(ctx, shape, "e"),
-    from: glued("Begin") ?? point("BeginX", "BeginY"),
-    to: glued("End") ?? point("EndX", "EndY"),
+    from: glued("Begin", "BeginX", "BeginY") ?? point("BeginX", "BeginY"),
+    to: glued("End", "EndX", "EndY") ?? point("EndX", "EndY"),
     routing:
       savedRouting === "straight" || savedRouting === "orthogonal"
         ? savedRouting
-        : rows > 2 || rs.value("ObjType") === "2" || /connector/i.test(shape.name ?? rs.master?.name ?? "")
+        : bends.length > 0 && square
           ? "orthogonal"
           : "straight",
-    text: textOf(rs),
+    text,
     stroke: parseColor(ctx.doc, rs.value("LineColor")) ?? "#000000",
     strokeWidth: round(Math.max(0.5, rs.number("LineWeight", 0.75 / 72) * PX_PER_INCH)),
     dash: dashOf(linePattern),
     startArrow: hasArrow(rs.value("BeginArrow")),
     endArrow: hasArrow(rs.value("EndArrow")),
   };
+  if (keep.includes("waypoints") && bends.length > 0) edge.waypoints = bends.map(([x, y]) => ({ x: round(x), y: round(y) }));
+  if (text.trim() !== "") {
+    const size = round(charFormat(ctx.doc, rs, rs.text()?.[0]?.cp ?? 0, PX_PER_INCH).size);
+    if (Math.abs(size - EDGE_LABEL_SIZE) > 0.05) edge.fontSize = size;
+    const block = textBlock(rs, rs.number("Width", 0), rs.number("Height", 0));
+    ctx.labels.set(edge.id, apply(multiply(m, block.m), block.w / 2, block.h / 2));
+  }
+  return edge;
+}
+
+/** Corners of a saved path, leaving out its ends and points on a straight run (such as line jumps). */
+function bendsOf(path: [number, number][]): [number, number][] {
+  const bends: [number, number][] = [];
+  for (let i = 1; i + 1 < path.length; i++) {
+    const prev = bends[bends.length - 1] ?? path[0]!;
+    const [x, y] = path[i]!;
+    const next = path[i + 1]!;
+    const ax = x - prev[0];
+    const ay = y - prev[1];
+    const bx = next[0] - x;
+    const by = next[1] - y;
+    const la = Math.hypot(ax, ay);
+    const lb = Math.hypot(bx, by);
+    // Within half a pixel of the line through its neighbours: not a corner.
+    if (la < 0.5 || lb < 0.5 || (Math.abs(ax * by - ay * bx) / Math.max(la, lb) < 0.5 && ax * bx + ay * by > 0)) continue;
+    bends.push([x, y]);
+  }
+  return bends;
 }
 
 function importComments(json: string | undefined, nodeIds: Set<string>): DiagramComment[] {
@@ -418,10 +520,22 @@ function importPage(doc: VisioDocument, page: Page): DiagramPage {
     connectors: [],
     usedIds: new Set(),
     imageTargets: new Map(getRelationships(doc.pkg, page.partName).map((r) => [r.id, r.target])),
+    labels: new Map(),
+    nodeById: new Map(),
   };
   const theme = pageThemeContext(doc, page);
   for (const shape of page.shapes) visit(ctx, resolveShape(doc, shape, undefined, theme), pageMatrix);
+  for (const n of ctx.nodes) ctx.nodeById.set(n.id, n);
   const edges = ctx.connectors.map(({ rs, parent }) => importConnector(ctx, page, rs, parent));
+  // Labels keep their place as an offset from the middle of the route, so they follow when shapes move.
+  for (const edge of edges) {
+    const at = ctx.labels.get(edge.id);
+    const route = at ? routeEdge(edge, ctx.nodeById) : undefined;
+    if (!at || !route) continue;
+    const mid = edgeLabel({}, route);
+    const offset = { x: round(at[0] - mid.x), y: round(at[1] - mid.y) };
+    if (Math.hypot(offset.x, offset.y) > 0.5) edge.labelOffset = offset;
+  }
   const result: DiagramPage = { id: newId("p"), name: page.name, width: round(width), height: round(height), nodes: ctx.nodes, edges };
   const comments = importComments(userValue(page.sheet, "OpenVisioComments"), new Set(ctx.nodes.map((n) => n.id)));
   if (comments.length > 0) result.comments = comments;

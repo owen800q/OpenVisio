@@ -1,6 +1,6 @@
 /** Editor state: the diagram, the selection and the undo history. */
 import { useCallback, useMemo, useRef, useState } from "react";
-import { createDiagram, type Diagram, type DiagramPage } from "@openvisio/core";
+import { createDiagram, followWaypoints, type Diagram, type DiagramPage } from "@openvisio/core";
 
 const HISTORY_LIMIT = 200;
 
@@ -101,7 +101,7 @@ export function useEditor(): Editor {
         const index = Math.min(pageIndexRef.current, diagram.pages.length - 1);
         const page = diagram.pages[index];
         if (!page) return diagram;
-        const next = update(page);
+        const next = followWaypoints(page, update(page));
         if (next === page) return diagram;
         return { ...diagram, pages: diagram.pages.map((p, i) => (i === index ? next : p)) };
       }, options);
