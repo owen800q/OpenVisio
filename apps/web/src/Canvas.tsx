@@ -3,12 +3,12 @@ import {
   DEFAULT_EDGE,
   DEFAULT_STYLE,
   activeRuns,
+  edgeLabel,
   fontFamily as cssFontFamily,
   hitNode,
   layoutPieces,
   isNodeEnd,
   measureText,
-  midpoint,
   newId,
   nodeCenter,
   nodeOutline,
@@ -239,8 +239,8 @@ function arrowHead(tip: Point, from: Point, strokeWidth: number): string {
 const EdgeView = memo(function EdgeView({ edge, route, bare, paper }: { edge: DiagramEdge; route: Point[]; bare?: boolean; paper: string }) {
   const first = route[0] as Point;
   const last = route[route.length - 1] as Point;
-  const [lx, ly] = midpoint(route);
-  const labelWidth = measureText(edge.text, 12) + 8;
+  const { x: lx, y: ly, fontSize } = edgeLabel(edge, route);
+  const labelWidth = measureText(edge.text, fontSize) + 8;
   return (
     <g data-id={edge.id}>
       {!bare && <path d={linePath(route)} className="edge-hit" />}
@@ -256,8 +256,8 @@ const EdgeView = memo(function EdgeView({ edge, route, bare, paper }: { edge: Di
       {edge.startArrow && <path d={arrowHead(first, route[1] as Point, edge.strokeWidth)} fill={edge.stroke} />}
       {edge.text && (
         <>
-          <rect x={lx - labelWidth / 2} y={ly - 9} width={labelWidth} height={18} fill={paper} />
-          <text className="label" x={lx} y={ly + 4} textAnchor="middle" fontSize={12} fill={edge.stroke} fontFamily="'IBM Plex Sans', sans-serif">
+          <rect x={lx - labelWidth / 2} y={ly - fontSize * 0.75} width={labelWidth} height={fontSize * 1.5} fill={paper} />
+          <text className="label" x={lx} y={ly + fontSize / 3} textAnchor="middle" fontSize={fontSize} fill={edge.stroke} fontFamily="'IBM Plex Sans', sans-serif">
             {edge.text}
           </text>
         </>
@@ -837,7 +837,9 @@ function TextEditor({
       height: (below ? fontSize * 2.6 : Math.max(node.h, fontSize * 1.6)) * view.zoom,
     };
   } else {
-    const [mx, my] = midpoint(routes.get(id) ?? [[0, 0]]);
+    const label = edgeLabel(edge ?? {}, routes.get(id) ?? [[0, 0]]);
+    const [mx, my] = [label.x, label.y];
+    fontSize = label.fontSize;
     box = { left: (mx - 80) * view.zoom + view.x, top: (my - 14) * view.zoom + view.y, width: 160 * view.zoom, height: 28 * view.zoom };
   }
 

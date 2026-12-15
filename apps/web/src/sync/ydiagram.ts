@@ -118,7 +118,10 @@ function fixNode(id: string, raw: Record<string, unknown>): DiagramNode {
 
 function fixEnd(v: unknown): EdgeEnd | undefined {
   if (!isObject(v)) return undefined;
-  if (typeof v.node === "string") return { node: v.node };
+  if (typeof v.node === "string") {
+    const at = v.at;
+    return isObject(at) && Number.isFinite(at.x) && Number.isFinite(at.y) ? { node: v.node, at: { x: at.x as number, y: at.y as number } } : { node: v.node };
+  }
   if (typeof v.x === "number" && typeof v.y === "number" && Number.isFinite(v.x) && Number.isFinite(v.y)) return { x: v.x, y: v.y };
   return undefined;
 }
@@ -128,7 +131,7 @@ function fixEdge(id: string, raw: Record<string, unknown>): DiagramEdge | undefi
   const from = fixEnd(raw.from);
   const to = fixEnd(raw.to);
   if (!from || !to) return undefined;
-  return {
+  const edge: DiagramEdge & Record<string, unknown> = {
     ...raw,
     id,
     from,
@@ -141,6 +144,11 @@ function fixEdge(id: string, raw: Record<string, unknown>): DiagramEdge | undefi
     startArrow: bool(raw.startArrow, DEFAULT_EDGE.startArrow),
     endArrow: bool(raw.endArrow, DEFAULT_EDGE.endArrow),
   };
+  const isPoint = (p: unknown) => isObject(p) && Number.isFinite(p.x) && Number.isFinite(p.y);
+  if (edge.waypoints !== undefined && !(Array.isArray(edge.waypoints) && edge.waypoints.every(isPoint))) delete edge.waypoints;
+  if (edge.labelOffset !== undefined && !isPoint(edge.labelOffset)) delete edge.labelOffset;
+  if (edge.fontSize !== undefined && !(typeof edge.fontSize === "number" && edge.fontSize > 0)) delete edge.fontSize;
+  return edge;
 }
 
 function fixComment(id: string, raw: Record<string, unknown>): DiagramComment {

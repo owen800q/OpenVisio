@@ -118,7 +118,13 @@ export function restyleNode(node: DiagramNode, patch: Partial<NodeStyle>): Diagr
   return next;
 }
 
-export type EdgeEnd = { node: string } | { x: number; y: number };
+/**
+ * A connector end: glued to a node, or a free page point. A glued end with
+ * `at` sits on that point of the node, as fractions of its box from the
+ * top-left corner (a Visio connection point); without it the end slides
+ * along the outline.
+ */
+export type EdgeEnd = { node: string; at?: { x: number; y: number } } | { x: number; y: number };
 export type Routing = "orthogonal" | "straight";
 
 export interface DiagramEdge {
@@ -132,6 +138,12 @@ export interface DiagramEdge {
   dash: Dash;
   startArrow: boolean;
   endArrow: boolean;
+  /** Bend points the route passes through, in page coordinates. Kept from Visio drawings. */
+  waypoints?: { x: number; y: number }[];
+  /** Label font size in pixels; EDGE_LABEL_SIZE when left out. */
+  fontSize?: number;
+  /** Where the label sits, as an offset from the middle of the route; the middle when left out. */
+  labelOffset?: { x: number; y: number };
 }
 
 /** A review comment pinned to the page. */
@@ -186,6 +198,9 @@ export const DEFAULT_STYLE: NodeStyle = {
   verticalAlign: "middle",
 };
 
+/** Font size of connector labels, in pixels, unless the connector has its own. */
+export const EDGE_LABEL_SIZE = 12;
+
 export const DEFAULT_EDGE = {
   routing: "orthogonal" as Routing,
   text: "",
@@ -226,7 +241,7 @@ export function createDiagram(): Diagram {
   return { pages: [createPage("Page-1")] };
 }
 
-export function isNodeEnd(end: EdgeEnd): end is { node: string } {
+export function isNodeEnd(end: EdgeEnd): end is { node: string; at?: { x: number; y: number } } {
   return "node" in end;
 }
 
@@ -258,6 +273,40 @@ export function commentPosition(page: DiagramPage, comment: DiagramComment): [nu
   return node ? [node.x + comment.x, node.y + comment.y] : [comment.x, comment.y];
 }
 
+/**
+ * Keep connectors' bend points in step with a change: they move along when
+ * both ends move by the same amount, and are dropped when the ends move apart,
+ * so the connector is routed afresh.
+ */
+export function followWaypoints(prev: DiagramPage, next: DiagramPage): DiagramPage {
+  if (next === prev || !next.edges.some((e) => e.waypoints)) return next;
+  const before = new Map(prev.nodes.map((n) => [n.id, n]));
+  const after = new Map(next.nodes.map((n) => [n.id, n]));
+  const shift = (a: EdgeEnd, b: EdgeEnd): [number, number] | undefined => {
+    if (!isNodeEnd(a) || !isNodeEnd(b)) return isNodeEnd(a) || isNodeEnd(b) ? undefined : [b.x - a.x, b.y - a.y];
+    const n = before.get(a.node);
+    const m = after.get(b.node);
+    if (a.node !== b.node || !n || !m || n.w !== m.w || n.h !== m.h || n.angle !== m.angle) return undefined;
+    return [m.x - n.x, m.y - n.y];
+  };
+  const old = new Map(prev.edges.map((e) => [e.id, e]));
+  let changed = false;
+  const edges = next.edges.map((e) => {
+    const o = old.get(e.id);
+    if (!e.waypoints || !o) return e;
+    const s = shift(o.from, e.from);
+    const t = shift(o.to, e.to);
+    if (s && t && s[0] === 0 && s[1] === 0 && t[0] === 0 && t[1] === 0) return e;
+    changed = true;
+    if (s && t && Math.abs(s[0] - t[0]) < 1e-6 && Math.abs(s[1] - t[1]) < 1e-6) {
+      return { ...e, waypoints: e.waypoints.map((p) => ({ x: p.x + s[0], y: p.y + s[1] })) };
+    }
+    const { waypoints: _waypoints, ...rest } = e;
+    return rest;
+  });
+  return changed ? { ...next, edges } : next;
+}
+
 /** Copy nodes, and the edges that run between them, with fresh ids and an offset. */
 export function duplicateItems(
   page: DiagramPage,
@@ -275,7 +324,7 @@ export function duplicateItems(
   const mapEnd = (end: EdgeEnd): EdgeEnd | undefined => {
     if (!isNodeEnd(end)) return { x: end.x + offset, y: end.y + offset };
     const id = map.get(end.node);
-    return id ? { node: id } : undefined;
+    return id ? { ...end, node: id } : undefined;
   };
   const edges: DiagramEdge[] = [];
   for (const e of page.edges) {
@@ -283,7 +332,10 @@ export function duplicateItems(
     if (!ids.has(e.id) && !(bothInside && isNodeEnd(e.from) && isNodeEnd(e.to))) continue;
     const from = mapEnd(e.from);
     const to = mapEnd(e.to);
-    if (from && to) edges.push({ ...e, id: newId("e"), from, to });
+    if (!from || !to) continue;
+    const copy: DiagramEdge = { ...e, id: newId("e"), from, to };
+    if (e.waypoints) copy.waypoints = e.waypoints.map((p) => ({ x: p.x + offset, y: p.y + offset }));
+    edges.push(copy);
   }
   return { nodes, edges };
 }

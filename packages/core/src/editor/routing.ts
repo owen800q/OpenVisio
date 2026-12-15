@@ -1,6 +1,6 @@
 /** Where connectors attach to shapes and which path they take. */
 import { flatten, nodeOutline } from "./library.js";
-import { isNodeEnd, type DiagramEdge, type DiagramNode, type DiagramPage, type EdgeEnd } from "./model.js";
+import { EDGE_LABEL_SIZE, isNodeEnd, type DiagramEdge, type DiagramNode, type DiagramPage, type EdgeEnd } from "./model.js";
 
 export type Point = [number, number];
 
@@ -66,16 +66,37 @@ export function borderPoint(node: DiagramNode, target: Point): Point {
 interface ResolvedEnd {
   center: Point;
   node?: DiagramNode;
+  /** The end sits on a fixed point of the node rather than on its outline. */
+  fixed?: boolean;
 }
 
 function resolveEnd(end: EdgeEnd, nodes: Map<string, DiagramNode>): ResolvedEnd | undefined {
   if (!isNodeEnd(end)) return { center: [end.x, end.y] };
   const node = nodes.get(end.node);
-  return node ? { center: nodeCenter(node), node } : undefined;
+  if (!node) return undefined;
+  return end.at ? { center: toPage(node, [end.at.x * node.w, end.at.y * node.h]), node, fixed: true } : { center: nodeCenter(node), node };
 }
 
 function attach(end: ResolvedEnd, toward: Point): Point {
-  return end.node ? borderPoint(end.node, toward) : end.center;
+  return end.node && !end.fixed ? borderPoint(end.node, toward) : end.center;
+}
+
+/**
+ * Where a connector leaves a node toward its nearest bend point. An
+ * orthogonal connector leaves straight up, down or sideways when the bend
+ * lies within the node's width or height, so its first leg stays square.
+ */
+function enter(end: ResolvedEnd, bend: Point, orthogonal: boolean): Point {
+  const n = end.node;
+  if (!n || end.fixed) return end.center;
+  if (orthogonal && n.angle === 0) {
+    const [x, y] = bend;
+    const inX = x > n.x && x < n.x + n.w;
+    const inY = y > n.y && y < n.y + n.h;
+    if (inX && !inY) return [x, y < n.y ? n.y : n.y + n.h];
+    if (inY && !inX) return [x < n.x ? n.x : n.x + n.w, y];
+  }
+  return borderPoint(n, bend);
 }
 
 /**
@@ -86,6 +107,13 @@ export function routeEdge(edge: DiagramEdge, nodes: Map<string, DiagramNode>): P
   const a = resolveEnd(edge.from, nodes);
   const b = resolveEnd(edge.to, nodes);
   if (!a || !b) return undefined;
+  const waypoints = (edge.waypoints ?? []).map((p): Point => [p.x, p.y]);
+  const first = waypoints[0];
+  const last = waypoints[waypoints.length - 1];
+  if (first && last) {
+    const orthogonal = edge.routing === "orthogonal";
+    return [enter(a, first, orthogonal), ...waypoints, enter(b, last, orthogonal)];
+  }
   if (edge.routing === "straight") {
     return [attach(a, b.center), attach(b, a.center)];
   }
@@ -137,6 +165,12 @@ export function midpoint(points: Point[]): Point {
     remaining -= length;
   }
   return points[0] ?? [0, 0];
+}
+
+/** Centre and font size of a connector's label on its route. */
+export function edgeLabel(edge: Pick<DiagramEdge, "fontSize" | "labelOffset">, route: Point[]): { x: number; y: number; fontSize: number } {
+  const [mx, my] = midpoint(route);
+  return { x: mx + (edge.labelOffset?.x ?? 0), y: my + (edge.labelOffset?.y ?? 0), fontSize: edge.fontSize ?? EDGE_LABEL_SIZE };
 }
 
 /** Distance from a point to a polyline. */

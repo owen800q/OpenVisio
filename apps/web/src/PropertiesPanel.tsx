@@ -262,7 +262,7 @@ export function PropertiesPanel({ editor, onDuplicate, onDelete, onOrder }: Prop
           <h4>Route</h4>
           <Seg
             value={edge.routing}
-            onChange={(routing) => patchEdges({ routing }, "routing")}
+            onChange={(routing) => patchEdges({ routing, waypoints: undefined }, "routing")}
             options={[
               { value: "orthogonal", label: "Orthogonal" },
               { value: "straight", label: "Straight" },

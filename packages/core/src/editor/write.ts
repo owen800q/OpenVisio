@@ -5,6 +5,7 @@ import { nodeOutline } from "./library.js";
 import {
   PX_PER_INCH,
   activeRuns,
+  isNodeEnd,
   type Dash,
   type Diagram,
   type DiagramEdge,
@@ -13,7 +14,7 @@ import {
   type FillGradient,
   type NodeStyle,
 } from "./model.js";
-import { midpoint, routePage, type Point } from "./routing.js";
+import { edgeLabel, routePage, type Point } from "./routing.js";
 import { DOCUMENT_XML, WINDOWS_XML } from "./template.js";
 
 export interface WriteOptions {
@@ -306,9 +307,11 @@ class Writer {
     const h = Math.max(Math.max(...ys) - minY, 0.01);
     const begin = pts[0] as Point;
     const end = pts[pts.length - 1] as Point;
-    const [labelX, labelY] = midpoint(pts);
-    const textWidth = inch(Math.max(40, edge.text.length * 8 + 12));
-    const textHeight = inch(20);
+    const label = edgeLabel(edge, route);
+    const labelX = inch(label.x);
+    const labelY = inch(pageHeight - label.y);
+    const textWidth = inch(Math.max(40, (edge.text.length * 8 + 12) * (label.fontSize / 12)));
+    const textHeight = inch(label.fontSize * 1.7);
     const cells = [
       cell("PinX", minX + w / 2),
       cell("PinY", minY + h / 2),
@@ -336,14 +339,22 @@ class Writer {
       cell("TxtLocPinY", textHeight / 2),
       cell("TextBkgnd", 2),
     ];
+    // Bend points and fixed glue points come back from the saved path on import.
+    const keep = [
+      edge.waypoints?.length ? "waypoints" : "",
+      isNodeEnd(edge.from) && edge.from.at ? "begin" : "",
+      isNodeEnd(edge.to) && edge.to.at ? "end" : "",
+    ]
+      .filter(Boolean)
+      .join(" ");
     const rows = pts
       .map(([x, y], i) => `<Row T='${i === 0 ? "MoveTo" : "LineTo"}' IX='${i + 1}'><Cell N='X' V='${num(x - minX)}'/><Cell N='Y' V='${num(y - minY)}'/></Row>`)
       .join("");
     return (
       `<Shape ID='${id}' NameU='Connector.${id}' Type='Shape' LineStyle='3' FillStyle='3' TextStyle='3'>` +
       cells.join("") +
-      `<Section N='User'>${userRow("OpenVisioType", "connector")}${userRow("OpenVisioRouting", edge.routing)}${userRow("OpenVisioId", edge.id)}</Section>` +
-      `<Section N='Character'><Row IX='0'>${colorCell("Color", edge.stroke)}${cell("Size", 12 / PX_PER_INCH, " U='PT'")}</Row></Section>` +
+      `<Section N='User'>${userRow("OpenVisioType", "connector")}${userRow("OpenVisioRouting", edge.routing)}${userRow("OpenVisioId", edge.id)}${keep ? userRow("OpenVisioKeep", keep) : ""}</Section>` +
+      `<Section N='Character'><Row IX='0'>${colorCell("Color", edge.stroke)}${cell("Size", label.fontSize / PX_PER_INCH, " U='PT'")}</Row></Section>` +
       `<Section N='Geometry' IX='0'>${cell("NoFill", 1)}${cell("NoLine", 0)}${cell("NoShow", 0)}${cell("NoSnap", 0)}${cell("NoQuickDrag", 0)}${rows}</Section>` +
       (edge.text ? `<Text>${esc(edge.text)}</Text>` : "") +
       `</Shape>`
