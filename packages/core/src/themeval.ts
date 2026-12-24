@@ -242,7 +242,8 @@ export class ThemeEvaluator {
     const index = this.matrix("Line");
     if (index <= 0) return this.rootValue(name);
     const line = this.scheme.lines[index - 1] ?? this.ctx.theme.shapes.lines[index - 1];
-    const ex = this.scheme.lineEx[index - 1] ?? {};
+    // This list has an entry for style 0; `lines` does not.
+    const ex = this.scheme.lineEx[index] ?? {};
     if (!line) return undefined;
     const ph = this.quickColor("Line");
     const fill = line.fill;

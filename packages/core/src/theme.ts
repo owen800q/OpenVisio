@@ -73,6 +73,10 @@ export interface ThemeFont {
 export interface FormatScheme {
   fills: ThemeFill[];
   lines: ThemeLine[];
+  /**
+   * Line extras by QuickStyle line style. Unlike `lines`, this list starts with
+   * an entry for style 0, so style 1 is `lineEx[1]` but `lines[0]`.
+   */
   lineEx: ThemeLineEx[];
   fonts: ThemeFont[];
   /** Visio fill pattern for each fill style (`vt:fillProps`). */
