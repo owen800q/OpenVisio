@@ -122,6 +122,83 @@ describe("themes", () => {
   });
 });
 
+/**
+ * The Office theme file with a style sheet like Visio's "Connector": arrows are
+ * themed and the QuickStyle line style is 1. `inner` is the connector's own cells,
+ * `end` replaces the arrow the theme gives to connector line styles 1 to 3.
+ */
+function themedConnector(inner = "", end?: number) {
+  const files = unzipSync(new Uint8Array(readFileSync(FIXTURE)));
+  const edit = (name: string, change: (xml: string) => string) => {
+    const before = strFromU8(files[name]!);
+    const after = change(before);
+    expect(after).not.toBe(before);
+    files[name] = strToU8(after);
+  };
+  const themed = ["BeginArrow", "EndArrow", "BeginArrowSize", "EndArrowSize", "LinePattern"]
+    .map((n) => `<Cell N='${n}' V='Themed' F='THEMEVAL()'/>`)
+    .join("");
+  edit("visio/document.xml", (xml) =>
+    xml.replace(
+      "</StyleSheets>",
+      `<StyleSheet ID='90' NameU='Test connector' LineStyle='3' FillStyle='3' TextStyle='3'><Cell N='QuickStyleLineMatrix' V='1'/>${themed}</StyleSheet></StyleSheets>`,
+    ),
+  );
+  edit("visio/pages/page1.xml", (xml) =>
+    xml.replace(
+      "</Shapes></PageContents>",
+      `<Shape ID='200' NameU='Link.200' Type='Shape' LineStyle='90' FillStyle='90' TextStyle='90'>` +
+        `<Cell N='PinX' V='3'/><Cell N='PinY' V='3'/><Cell N='Width' V='2'/><Cell N='Height' V='0'/><Cell N='LocPinX' V='1'/><Cell N='LocPinY' V='0'/>` +
+        `<Cell N='BeginX' V='2'/><Cell N='BeginY' V='3'/><Cell N='EndX' V='4'/><Cell N='EndY' V='3'/>${inner}` +
+        `<Section N='Geometry' IX='0'><Cell N='NoFill' V='1'/><Row T='MoveTo' IX='1'><Cell N='X' V='0'/><Cell N='Y' V='0'/></Row>` +
+        `<Row T='LineTo' IX='2'><Cell N='X' V='2'/><Cell N='Y' V='0'/></Row></Section></Shape></Shapes></PageContents>`,
+    ),
+  );
+  if (end !== undefined) edit("visio/theme/theme1.xml", (xml) => xml.replace(/ end="4"/g, ` end="${end}"`));
+  const doc = openVsdx(zipSync(files));
+  const page = doc.pages[0]!;
+  const rs = resolveShape(doc, page.shapes.find((s) => s.id === "200")!, undefined, pageThemeContext(doc, page));
+  const svg = /<g class="ov-shape" data-shape-id="200".*?<\/g>/.exec(renderPage(doc, page).svg)?.[0] ?? "";
+  const edges = importVsdx(doc).pages[0]!.edges;
+  expect(edges).toHaveLength(1);
+  const edge = edges[0];
+  return { rs, edge, arrows: svg.split('class="ov-arrow"').length - 1 };
+}
+
+describe("themed connector arrows", () => {
+  it("takes the arrow of line style 1 from the theme", () => {
+    const { rs, edge, arrows } = themedConnector();
+    expect(rs.cell("EndArrow")?.v).toBe("Themed");
+    expect(rs.value("EndArrow")).toBe("4");
+    expect(rs.value("BeginArrow")).toBe("0");
+    expect(arrows).toBe(1);
+    expect(edge).toMatchObject({ startArrow: false, endArrow: true });
+  });
+
+  it("matches each line style with its own line extras", () => {
+    // In this theme style 2 has pattern 9 and style 3 has a smaller arrow.
+    const style = (n: number) => themedConnector(`<Cell N='QuickStyleLineMatrix' V='${n}'/>`).rs;
+    expect([1, 2, 3].map((n) => style(n).value("LinePattern"))).toEqual(["1", "9", "1"]);
+    expect([1, 2, 3].map((n) => style(n).value("EndArrowSize"))).toEqual(["2", "2", "1"]);
+    expect([1, 2, 3].map((n) => style(n).value("EndArrow"))).toEqual(["4", "4", "4"]);
+    // Style 0 is the document's root style sheet, which has no arrow.
+    expect(style(0).value("EndArrow")).toBe("0");
+  });
+
+  it("draws no arrow when the connector itself says none", () => {
+    const { edge, arrows } = themedConnector(`<Cell N='EndArrow' V='0'/>`);
+    expect(arrows).toBe(0);
+    expect(edge?.endArrow).toBe(false);
+  });
+
+  it("draws no arrow when the theme has none", () => {
+    const { rs, edge, arrows } = themedConnector("", 0);
+    expect(rs.value("EndArrow")).toBe("0");
+    expect(arrows).toBe(0);
+    expect(edge?.endArrow).toBe(false);
+  });
+});
+
 describe("gradients", () => {
   it("draws a linear gradient with every stop", () => {
     const doc = openVsdx(themedFile());
