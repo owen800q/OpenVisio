@@ -317,7 +317,10 @@ fn main() {
         ],
         ..AppSpec::new("OpenVisio", (1360.0, 860.0), || Desk::new(Prefs::memory(), None), view::view)
     };
-    let app = App::new(spec);
+    #[cfg(windows)]
+    rune::set_app_icon_resource(1);
+    // A drawing editor wants the room, and a fixed size may not fit a small screen.
+    let app = App::new(spec).maximized(true);
     let handle = app.handle();
     if let Some(listener) = listener {
         serve(&handle, listener);

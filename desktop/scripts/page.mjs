@@ -1,5 +1,5 @@
 // Runs JavaScript in the page of a running OpenVisio for Windows and prints the result.
-// Start the app with WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9222.
+// WebView2 must have been started with --remote-debugging-port=9222; see smoke-windows.ps1.
 // Usage: node page.mjs "<expression>"
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 let page;

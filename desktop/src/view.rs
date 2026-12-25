@@ -7,6 +7,8 @@ use crate::{Desk, address};
 
 /// Height of the strip above the editor.
 pub const STRIP: f32 = 34.0;
+/// On macOS the strip is also the title bar, so it leaves room for the window's three buttons.
+const LEFT: f32 = if cfg!(target_os = "macos") { 82.0 } else { 12.0 };
 
 fn button(key: &'static str, label: &'static str, main: bool, on_press: impl Fn(&mut Desk, &mut Tx) + 'static) -> El {
     let t = tok::theme(false);
@@ -38,8 +40,10 @@ fn strip(s: &Desk) -> El {
         .key("strip")
         .w_full()
         .h(STRIP)
-        .px(space::S3)
+        .pl(LEFT)
+        .pr(space::S3)
         .gap(space::S3)
+        .window_drag()
         .center_y()
         .fill(t.card)
         .child(text(place).key("place").font(type_::LABEL).color(t.text));

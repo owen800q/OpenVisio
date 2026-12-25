@@ -1,8 +1,13 @@
 # Starts the built app on a real Windows desktop and uses it: the editor loads, fills the
-# window, saves a file through the Save dialog, and keeps its storage after a restart.
+# window, saves a file through the Save dialog, connects to a team server, and keeps its
+# storage and its choice of server after a restart. Meant for a throwaway machine: it changes
+# a machine-wide WebView2 setting.
 param([string]$Exe, [string]$Shots)
 $ErrorActionPreference = "Stop"
-$env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=9222"
+# The environment variable for this has no effect on programs started as administrator.
+$policy = "HKLM:\Software\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments"
+New-Item -Force $policy | Out-Null
+Set-ItemProperty $policy (Split-Path $Exe -Leaf) "--remote-debugging-port=9222"
 New-Item -ItemType Directory -Force $Shots | Out-Null
 $Shots = (Resolve-Path $Shots).Path
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
@@ -51,9 +56,35 @@ Start-Process $Exe
 Start-Sleep 4
 Check "a second start uses the first window" ((Get-Process -Name $app.ProcessName).Count -eq 1)
 
-$app.CloseMainWindow() | Out-Null
-Check "it closes" ($app.WaitForExit(15000))
-Start-Sleep 3
-$app = Start-Process $Exe -PassThru
-Check "storage is kept after a restart" ((Page "localStorage.getItem('smoke')") -eq "kept")
+$team = Start-Process node -ArgumentList "$PSScriptRoot/team-server.mjs" -PassThru -NoNewWindow
+Add-Type -Namespace Smoke -Name Mouse -MemberDefinition @"
+[DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+[DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint x, uint y, uint data, UIntPtr extra);
+"@
+$screen = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+[Smoke.Mouse]::SetCursorPos($screen.Width - 90, 48) | Out-Null
+Start-Sleep 1
+[Smoke.Mouse]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
+[Smoke.Mouse]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+Start-Sleep 2
+Shot "4-server-dialog"
+[System.Windows.Forms.SendKeys]::SendWait("127.0.0.1:9333{ENTER}")
+Start-Sleep 5
+Shot "5-team-server"
+Check "it shows the team server" ((Page "location.origin") -eq "http://127.0.0.1:9333")
+
+function Restart-App {
+  $script:app.CloseMainWindow() | Out-Null
+  Check "it closes" ($script:app.WaitForExit(15000))
+  Start-Sleep 3
+  $script:app = Start-Process $Exe -PassThru
+  Start-Sleep 8
+}
+Restart-App
+Check "it remembers the team server" ((Page "location.origin") -eq "http://127.0.0.1:9333")
+Stop-Process -Id $team.Id
+Restart-App
+Shot "6-server-gone"
+Check "without the team server it shows this computer" ((Page "location.origin") -eq "http://127.0.0.1:28417")
+Check "storage is kept" ((Page "localStorage.getItem('smoke')") -eq "kept")
 Stop-Process -Id $app.Id
