@@ -76,8 +76,14 @@ export async function buildVsdx(diagram: Diagram, title: string): Promise<Uint8A
   });
 }
 
+/** Hand a finished file to the person: a browser download, or a Save dialog in the desktop app. */
 export function download(bytes: Uint8Array, name: string, type = "application/vnd.ms-visio.drawing"): void {
   const blob = new Blob([bytes as BlobPart], { type });
+  const desktop = window.openvisioDesktop;
+  if (desktop) {
+    void readAsDataUrl(blob).then((url) => desktop.save(name, url.slice(url.indexOf(",") + 1)));
+    return;
+  }
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
   link.href = url;

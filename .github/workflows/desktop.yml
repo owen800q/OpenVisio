@@ -1,0 +1,144 @@
+name: Desktop app
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The same commit as in desktop/Cargo.toml.
+  RUNE_REV: fe9b5cfd5409a32d66958d3ecad4645197ae2c75
+
+jobs:
+  check:
+    name: Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: grep -q "rev = \"$RUNE_REV\"" desktop/Cargo.toml
+      - run: rustup toolchain install 1.99.1 --profile minimal
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop
+      - run: cargo test --locked
+        working-directory: desktop
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-web-dist
+          path: apps/web/dist
+          if-no-files-found: error
+
+  windows:
+    name: Windows
+    needs: check
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: desktop-web-dist
+          path: apps/web/dist
+      - run: rustup toolchain install 1.99.1 --profile minimal
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop
+      - run: cargo build --release --locked
+        working-directory: desktop
+      - name: Use the app
+        run: ./desktop/scripts/smoke-windows.ps1 -Exe desktop/target/release/openvisio-desktop.exe -Shots shots
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: desktop-windows-screenshots
+          path: shots
+      - name: Package
+        shell: bash
+        run: |
+          mkdir OpenVisio
+          cp desktop/target/release/openvisio-desktop.exe OpenVisio/OpenVisio.exe
+          cp LICENSE OpenVisio/LICENSE.txt
+          7z a OpenVisio-windows-x64.zip OpenVisio
+          sha256sum OpenVisio-windows-x64.zip > OpenVisio-windows-x64.zip.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OpenVisio-windows-x64
+          path: OpenVisio-windows-x64.zip*
+          if-no-files-found: error
+
+  macos:
+    name: macOS (${{ matrix.name }})
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: apple-silicon, target: aarch64-apple-darwin }
+          - { name: intel, target: x86_64-apple-darwin }
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: desktop-web-dist
+          path: apps/web/dist
+      - run: rustup toolchain install 1.99.1 --profile minimal --target ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop
+          key: ${{ matrix.target }}
+      - run: cargo +1.99.1 install --git https://github.com/anomalyco/rune --rev "$RUNE_REV" --locked rune-cli
+      - run: desktop/scripts/package-mac.sh ${{ matrix.target }} "$PWD/OpenVisio-macos-${{ matrix.name }}.dmg"
+      - name: Start the app and take its picture
+        if: matrix.name == 'apple-silicon'
+        run: |
+          open desktop/target/bundle-${{ matrix.target }}/OpenVisio.app
+          sleep 15
+          mkdir shots
+          screencapture -x shots/editor.png
+          curl -fsS http://127.0.0.1:28417/api/share | grep -q false
+          pgrep -f OpenVisio.app
+      - uses: actions/upload-artifact@v4
+        if: always() && matrix.name == 'apple-silicon'
+        with:
+          name: desktop-macos-screenshots
+          path: shots
+      - run: shasum -a 256 OpenVisio-macos-*.dmg > OpenVisio-macos-${{ matrix.name }}.dmg.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OpenVisio-macos-${{ matrix.name }}
+          path: OpenVisio-macos-*
+          if-no-files-found: error
+
+  publish:
+    name: Attach the apps to the published release
+    if: github.event_name == 'release'
+    needs: [windows, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: OpenVisio-*
+          merge-multiple: true
+      - name: Upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload "$TAG" OpenVisio-* --repo "$GITHUB_REPOSITORY"
