@@ -11,6 +11,11 @@ Set-ItemProperty $policy (Split-Path $Exe -Leaf) "--remote-debugging-port=9222"
 New-Item -ItemType Directory -Force $Shots | Out-Null
 $Shots = (Resolve-Path $Shots).Path
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+Add-Type -Namespace Smoke -Name User -MemberDefinition @"
+[DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+[DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint x, uint y, uint data, UIntPtr extra);
+[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string type, string title);
+"@
 
 function Shot($name) {
   $area = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
@@ -40,10 +45,18 @@ Check "the page fills the window" ($width -gt 780)
 Page "localStorage.setItem('smoke', 'kept')" | Out-Null
 Shot "1-editor"
 
-$file = Join-Path $env:TEMP "openvisio-smoke.vsdx"
+# A short path without "~", which SendKeys would read as Enter.
+$file = "C:\Users\Public\openvisio-smoke.vsdx"
 Remove-Item $file -ErrorAction SilentlyContinue
 Page "dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true, bubbles: true })), true" | Out-Null
-Start-Sleep 5
+# The first dialog on a fresh machine can take several seconds.
+$dialog = [IntPtr]::Zero
+for ($i = 0; $i -lt 60 -and $dialog -eq [IntPtr]::Zero; $i++) {
+  Start-Sleep -Milliseconds 500
+  $dialog = [Smoke.User]::FindWindow("#32770", "Save")
+}
+Check "Save opens the system's dialog" ($dialog -ne [IntPtr]::Zero)
+Start-Sleep 3
 Shot "2-save-dialog"
 [System.Windows.Forms.SendKeys]::SendWait("^a$file{ENTER}")
 Start-Sleep 4
@@ -57,15 +70,11 @@ Start-Sleep 4
 Check "a second start uses the first window" ((Get-Process -Name $app.ProcessName).Count -eq 1)
 
 $team = Start-Process node -ArgumentList "$PSScriptRoot/team-server.mjs" -PassThru -NoNewWindow
-Add-Type -Namespace Smoke -Name Mouse -MemberDefinition @"
-[DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
-[DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint x, uint y, uint data, UIntPtr extra);
-"@
 $screen = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
-[Smoke.Mouse]::SetCursorPos($screen.Width - 90, 48) | Out-Null
+[Smoke.User]::SetCursorPos($screen.Width - 90, 40) | Out-Null
 Start-Sleep 1
-[Smoke.Mouse]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
-[Smoke.Mouse]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+[Smoke.User]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
+[Smoke.User]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
 Start-Sleep 2
 Shot "4-server-dialog"
 [System.Windows.Forms.SendKeys]::SendWait("127.0.0.1:9333{ENTER}")
