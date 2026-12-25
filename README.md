@@ -40,6 +40,22 @@ Saved files are checked by reading them back with OpenVisio's own reader. They h
 
 Not there yet: `.vssx` stencils, grouping and alignment, theme effects (shadows, glow, bevels), line gradients, bullets and paragraph spacing, EMF/WMF images, and legacy binary `.vsd` files. See [Roadmap](#roadmap).
 
+## Desktop app
+
+OpenVisio also runs as an app on Windows and macOS, without a server or a browser. It is the same editor in a window built with [Rune](https://github.com/anomalyco/rune).
+
+- **Windows** (10 or 11, 64-bit): unzip `OpenVisio-windows-x64.zip` and start `OpenVisio.exe`. It uses Microsoft's WebView2, which is part of Windows 11 and of an up-to-date Windows 10.
+- **macOS** (13 or later): open the `.dmg` for your Mac, `apple-silicon` or `intel`, and drag OpenVisio to Applications.
+- **Linux**: not yet, because Rune cannot hold a web view there. Use the server and your browser.
+
+The apps are attached to each GitHub release. For a development build, open **Actions → Desktop app** and choose a successful run. They are not signed with a paid certificate, so the system warns the first time: on Windows choose **More info → Run anyway**, on macOS open **System Settings → Privacy & Security** and choose **Open Anyway**.
+
+Your drawing in progress, shapes and settings stay on your computer. They are separate from the ones in your browser, so to move a drawing over, save it as `.vsdx` and open the file in the app. **Save** and **Export** ask where to put the file.
+
+A share link must point at a computer others can reach, so sharing is off until you choose **Connect to a team server…** in the strip at the top and enter the address of your team's OpenVisio server, or paste a share link. **Use this computer** goes back. The app remembers the choice.
+
+The app serves its page on `127.0.0.1:28417`, for this computer only. The `OPENVISIO_AI_*` and `OPENVISIO_ENABLE_MCP` options below also work for the app when set as environment variables.
+
 ## Run it on your network
 
 ### Red Hat Enterprise Linux 8.10 (x86_64)
@@ -197,6 +213,7 @@ Open a file by link with `?file=`, for a file served from the same origin: `http
 | `packages/core` | TypeScript library: reads the `.vsdx` package, models pages, shapes, masters and style sheets, and renders pages to SVG. `src/editor` holds the editor's diagram model, connector routing, and the `.vsdx` writer and importer. No browser dependencies. |
 | `apps/web` | The web app (React + Vite). |
 | `server` | Rust program that embeds the built web app and serves it. |
+| `desktop` | The desktop app: a Rune window with the editor in the system's web view, and the server inside it. Its own Cargo workspace; run it with `cargo run` in that folder after `npm run build`. |
 | `fixtures/vsdx` | Real Visio files used by the tests. |
 
 ### How a file becomes a picture
@@ -217,7 +234,7 @@ The editor does not edit ShapeSheets. It has its own small model (`editor/model.
 2. ~~Authoring basics, connectors and save as `.vsdx`~~ (this version)
 4. ~~Export to PNG, SVG and PDF~~ (this version); **grouping and alignment**; `.vssx` stencils
 4. **Export** to PNG, SVG and PDF; grouping and alignment; `.vssx` stencils
-5. **Desktop app** with Tauri, from the same code
+5. ~~Desktop app for Windows and macOS~~ (this version); Linux, installer and opening `.vsdx` files by double-click
 6. **Legacy `.vsd` import**
 
 ## License

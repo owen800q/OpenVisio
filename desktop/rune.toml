@@ -1,0 +1,6 @@
+[bundle]
+name = "OpenVisio"
+id = "io.github.owen800q.openvisio"
+category = "public.app-category.graphics-design"
+copyright = "OpenVisio contributors, MIT license"
+min_macos = "13.0"

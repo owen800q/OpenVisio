@@ -7,7 +7,7 @@ coverage/
 .DS_Store
 *.log
 
-# Tauri / Rust (desktop shell, added later)
+# Rust
 target/
 **/*.rs.bk
 *.pdb
