@@ -24,7 +24,10 @@ jobs:
           ./desktop/scripts/defender-scan.ps1 -Path (Get-ChildItem b*/*.zip, b*/OpenVisio/OpenVisio.exe).FullName
       - name: Start each with real-time protection on
         if: always()
+        timeout-minutes: 4
         run: |
+          # The mark of a download makes Windows ask before it starts a program, and nobody is here to answer.
+          Get-ChildItem b*/OpenVisio/OpenVisio.exe | Unblock-File
           foreach ($exe in Get-ChildItem b*/OpenVisio/OpenVisio.exe) {
             try { $p = Start-Process $exe.FullName -PassThru; Start-Sleep 12; Write-Host "$($exe.FullName) running: $(-not $p.HasExited)"; Stop-Process -Id $p.Id -ErrorAction SilentlyContinue } catch { Write-Host "$($exe.FullName) did not start: $_" }
             Start-Sleep 2
