@@ -1,7 +1,7 @@
 # Has Microsoft Defender check files the way it checks a download on someone's computer: newest
 # definitions, and the files marked as coming from the internet. Fails if it finds anything, or
-# if Defender cannot run. GitHub's machines cannot use Defender's cloud check, which can still
-# block a new, unsigned program on someone's computer. Meant for a throwaway machine.
+# if Defender cannot run. The cloud check takes a while to start on a test machine; the last line
+# says if it was used. Meant for a throwaway machine.
 param([Parameter(Mandatory)][string[]]$Path)
 $ErrorActionPreference = "Stop"
 $tool = "$env:ProgramFiles\Windows Defender\MpCmdRun.exe"
@@ -14,8 +14,13 @@ foreach ($kind in "ExclusionPath", "ExclusionProcess", "ExclusionExtension") {
   if ($values) { $arguments = @{ $kind = $values }; Remove-MpPreference @arguments }
 }
 & $tool -SignatureUpdate | Out-Host
-& $tool -ValidateMapsConnection | Out-Host
-$cloud = $LASTEXITCODE -eq 0
+$cloud = $false
+for ($i = 0; $i -lt 12 -and -not $cloud; $i++) {
+  if ($i) { Start-Sleep 10 }
+  $answer = & $tool -ValidateMapsConnection
+  $cloud = $LASTEXITCODE -eq 0
+}
+$answer | Out-Host
 $status = Get-MpComputerStatus
 Write-Host "engine $($status.AMEngineVersion), definitions $($status.AntivirusSignatureVersion) from $($status.AntivirusSignatureLastUpdated), real-time $($status.RealTimeProtectionEnabled), cloud check $cloud, preference $((Get-MpPreference).MAPSReporting), mode $($status.AMRunningMode)"
 
