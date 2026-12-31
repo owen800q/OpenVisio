@@ -1,0 +1,33 @@
+name: Defender check of the shipped builds
+on:
+  push:
+    branches: [features/project-thread-wfd37a]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  scan:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, windows-2022]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          foreach ($run in "51705041900", "52890812279", "52900749359") {
+            gh run download $run -n OpenVisio-windows-x64 -D "b$run"
+            Expand-Archive "b$run/OpenVisio-windows-x64.zip" "b$run"
+          }
+          ./desktop/scripts/defender-scan.ps1 -Path (Get-ChildItem b*/*.zip, b*/OpenVisio/OpenVisio.exe).FullName
+      - name: Start each with real-time protection on
+        if: always()
+        run: |
+          foreach ($exe in Get-ChildItem b*/OpenVisio/OpenVisio.exe) {
+            try { $p = Start-Process $exe.FullName -PassThru; Start-Sleep 12; Write-Host "$($exe.FullName) running: $(-not $p.HasExited)"; Stop-Process -Id $p.Id -ErrorAction SilentlyContinue } catch { Write-Host "$($exe.FullName) did not start: $_" }
+            Start-Sleep 2
+          }
+          Get-MpThreatDetection | Format-List | Out-Host
+          Get-WinEvent -LogName "Microsoft-Windows-Windows Defender/Operational" -MaxEvents 30 | Where-Object Id -in 1006,1007,1015,1116,1117,1121,1122 | Format-List TimeCreated, Id, Message | Out-Host
