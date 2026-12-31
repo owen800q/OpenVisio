@@ -4,6 +4,8 @@ use rune::{AppHandle, NativeView};
 
 use crate::Desk;
 
+pub const DRAWN: &str = "drawn";
+
 pub enum Web {}
 
 impl Web {
