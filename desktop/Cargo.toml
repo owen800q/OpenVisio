@@ -19,6 +19,7 @@ url = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "net"] }
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+openvisio-server = { path = "../server", features = ["system-tls"] }
 wry = "0.58"
 
 [build-dependencies]

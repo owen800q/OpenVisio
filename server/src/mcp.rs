@@ -430,6 +430,7 @@ mod tests {
         let state = Arc::new(AppState {
             mcp: Some(bridge),
             relay: None,
+            forward: None,
             model: None,
             shares: None,
             ai_clients: Vec::new(),

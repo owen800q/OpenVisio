@@ -10,6 +10,10 @@ publish = false
 name = "openvisio"
 path = "src/main.rs"
 
+[features]
+# For the desktop app on Windows and macOS: AI requests use the system's proxy, TLS and trusted certificates.
+system-tls = ["reqwest/native-tls", "reqwest/system-proxy"]
+
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws", "query", "json"] }
 getrandom = "0.3"

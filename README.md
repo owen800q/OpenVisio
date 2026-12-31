@@ -54,6 +54,8 @@ Your drawing in progress, shapes and settings stay on your computer. They are se
 
 A share link must point at a computer others can reach, so sharing is off until you choose **Connect to a team server…** in the strip at the top and enter the address of your team's OpenVisio server, or paste a share link. **Use this computer** goes back. The app remembers the choice.
 
+The AI agent in the app works with any OpenAI-compatible endpoint your computer can reach, including one on your intranet: the app sends the requests itself, so the endpoint does not have to accept calls from a browser. While the window shows a team server, that server's AI settings apply instead.
+
 The app serves its page on `127.0.0.1:28417`, for this computer only. The `OPENVISIO_AI_*` and `OPENVISIO_ENABLE_MCP` options below also work for the app when set as environment variables.
 
 ## Run it on your network
@@ -176,7 +178,7 @@ With diagram tools enabled, the model may spend up to three extra rounds inspect
 
 Pictures of the original page and a simulated draft are optional and disabled by default. Enabling this setting lets a vision model request one comparison per turn. These images can contain visible text and embedded pictures. Internal notes are excluded. The picture setting for checks after Apply is separate.
 
-**When the endpoint refuses browsers.** Many cloud APIs do not accept calls made straight from a web page (CORS). For those, the server can relay the requests:
+**When the endpoint refuses browsers.** Many cloud APIs do not accept calls made straight from a web page (CORS). The desktop app reaches them without any set-up. For the browser, the server can relay the requests:
 
 ```sh
 OPENVISIO_AI_KEY=sk-... ./openvisio --ai-url https://api.example.com/v1 --ai-model some-model

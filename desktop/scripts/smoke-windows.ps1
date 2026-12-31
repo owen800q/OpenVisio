@@ -39,6 +39,26 @@ Check "the app is running" (-not $app.HasExited)
 Check "the editor is loaded" (Page "new Promise(r => { const t = setInterval(() => { if (document.querySelector('svg')) { clearInterval(t); r(true) } }, 200) })")
 Check "it is served from this computer" ((Page "location.origin") -eq "http://127.0.0.1:28417")
 Check "sharing is off here" (-not (Page "fetch('./api/share').then(r => r.json()).then(b => b.enabled)"))
+
+# An AI endpoint that refuses browsers, as most do: the page alone cannot call it, the app can.
+$endpoint = Start-Process node -ArgumentList "$PSScriptRoot/ai-endpoint.mjs" -PassThru -NoNewWindow
+Start-Sleep 2
+Check "the page alone cannot reach the AI endpoint" (Page "fetch('http://127.0.0.1:9444/v1/models').then(() => false, () => true)")
+Page "localStorage.setItem('openvisio.ai', JSON.stringify({ baseUrl: 'http://127.0.0.1:9444/v1', apiKey: 'smoke-key', model: 'smoke-model' })), setTimeout(() => location.reload(), 100), true" | Out-Null
+Start-Sleep 4
+$press = "const press = (find) => new Promise((r, fail) => { let n = 0; const t = setInterval(() => { const b = [...document.querySelectorAll('button')].find(find); if (b) { clearInterval(t); b.click(); r() } else if (++n > 50) { clearInterval(t); fail(new Error('no ' + find)) } }, 100) });"
+$answer = Page "(async () => { $press await press((b) => b.textContent.trim() === 'AI'); await press((b) => b.textContent.includes('AI agent settings')); await press((b) => b.textContent.includes('Test connection')); for (let i = 0; i < 100; i++) { const line = document.querySelector('.testline span'); if (line && line.textContent && !line.textContent.startsWith('Testing')) return line.textContent; await new Promise((r) => setTimeout(r, 100)) } return 'no answer' })()"
+Write-Host "AI test: $answer"
+Shot "0-ai-settings"
+Check "Test connection works in the app" ($answer -like "*Works*")
+# A trusted public certificate, through the system's TLS. Any answer from the endpoint will do.
+$public = Page "fetch('./api/ai/forward', { headers: { 'X-AI-Endpoint': 'https://api.openai.com/v1/models' } }).then(async (r) => r.status + ' ' + r.headers.has('x-forward-failed') + ' ' + (await r.text()).slice(0, 200))"
+Write-Host "https: $public"
+Check "an https endpoint answers" ($public -like "401 false*")
+Stop-Process -Id $endpoint.Id
+Page "localStorage.removeItem('openvisio.ai'), setTimeout(() => location.reload(), 100), true" | Out-Null
+Start-Sleep 4
+
 $width = Page "innerWidth"
 Write-Host "page size: $width x $(Page 'innerHeight')"
 Check "the page fills the window" ($width -gt 780)

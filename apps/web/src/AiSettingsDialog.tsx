@@ -140,7 +140,9 @@ export function AiSettingsDialog({ settings, server, onSave, onClose }: AiSettin
           <div className="info">
             {relay
               ? "Requests go from your browser to this OpenVisio server, which passes them to the endpoint its administrator chose."
-              : "The key is kept in this browser only. Requests go from your browser straight to the endpoint, so it must accept calls from a browser (CORS). Local servers such as Ollama and LM Studio usually do. For others, whoever runs OpenVisio can turn on the server relay."}{" "}
+              : server.forward
+                ? "The key is kept on this computer only. Requests go from the OpenVisio app straight to the endpoint."
+                : "The key is kept in this browser only. Requests go from your browser straight to the endpoint, so it must accept calls from a browser (CORS). Local servers such as Ollama and LM Studio usually do. For others, whoever runs OpenVisio can turn on the server relay."}{" "}
             The page's shapes, text and connectors are sent with each request. Internal notes are never sent.
           </div>
         </div>
