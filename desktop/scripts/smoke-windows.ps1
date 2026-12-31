@@ -16,6 +16,48 @@ Add-Type -Namespace Smoke -Name User -MemberDefinition @"
 [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint x, uint y, uint data, UIntPtr extra);
 [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string type, string title);
 "@
+# Films the screen while the app starts: keeps each picture that differs from the one before,
+# and measures how much of the area below the strip is pure black or pure white.
+Add-Type -ReferencedAssemblies System.Drawing, System.Drawing.Common, System.Drawing.Primitives, System.Windows.Forms, System.Collections, System.Console, System.Runtime.Extensions -TypeDefinition @"
+using System; using System.Diagnostics; using System.Drawing; using System.IO;
+public static class Film {
+  public static double Black, White; public static int Frames;
+  public static void Record(int milliseconds, int width, int height, string folder) {
+    Black = White = 0; Frames = 0;
+    Directory.CreateDirectory(folder);
+    var clock = Stopwatch.StartNew(); string last = ""; int kept = 0;
+    using (var picture = new Bitmap(width, height)) using (var screen = Graphics.FromImage(picture)) {
+      while (clock.ElapsedMilliseconds < milliseconds) {
+        long at = clock.ElapsedMilliseconds;
+        screen.CopyFromScreen(0, 0, 0, 0, picture.Size);
+        int black = 0, white = 0, all = 0; var look = new System.Text.StringBuilder();
+        for (int y = 80; y < height - 60; y += 16) for (int x = 8; x < width - 8; x += 16) {
+          int color = picture.GetPixel(x, y).ToArgb() & 0xffffff; all++;
+          if (color == 0) black++; else if (color == 0xffffff) white++;
+          look.Append(color.ToString("x6"));
+        }
+        double b = (double)black / all, w = (double)white / all;
+        Black = Math.Max(Black, b); White = Math.Max(White, w); Frames++;
+        if (look.ToString() != last && kept < 40) {
+          last = look.ToString(); kept++;
+          picture.Save(Path.Combine(folder, at.ToString("00000") + ".png"));
+          Console.WriteLine("  {0} ms: {1:P0} black, {2:P0} white", at, b, w);
+        }
+      }
+    }
+  }
+}
+"@
+
+function Start-App($film) {
+  $script:app = Start-Process $Exe -PassThru
+  $area = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+  [Film]::Record(8000, $area.Width, $area.Height, (Join-Path $Shots $film))
+  Write-Host "$film`: $([Film]::Frames) pictures, at most $([math]::Round([Film]::Black * 100))% black and $([math]::Round([Film]::White * 100))% white"
+  if ([Film]::Black -gt 0.05) { $script:flashes += "$film shows black" }
+  if ([Film]::White -gt 0.5) { $script:flashes += "$film shows an empty white page" }
+}
+$flashes = @()
 
 function Shot($name) {
   $area = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
@@ -33,8 +75,7 @@ function Check($what, $ok) {
   Write-Host "ok: $what"
 }
 
-$app = Start-Process $Exe -PassThru
-Start-Sleep 8
+Start-App "start-first"
 Check "the app is running" (-not $app.HasExited)
 Check "the editor is loaded" (Page "new Promise(r => { const t = setInterval(() => { if (document.querySelector('svg')) { clearInterval(t); r(true) } }, 200) })")
 Check "it is served from this computer" ((Page "location.origin") -eq "http://127.0.0.1:28417")
@@ -102,18 +143,18 @@ Start-Sleep 5
 Shot "5-team-server"
 Check "it shows the team server" ((Page "location.origin") -eq "http://127.0.0.1:9333")
 
-function Restart-App {
+function Restart-App($film) {
   $script:app.CloseMainWindow() | Out-Null
   Check "it closes" ($script:app.WaitForExit(15000))
   Start-Sleep 3
-  $script:app = Start-Process $Exe -PassThru
-  Start-Sleep 8
+  Start-App $film
 }
-Restart-App
+Restart-App "start-team-server"
 Check "it remembers the team server" ((Page "location.origin") -eq "http://127.0.0.1:9333")
 Stop-Process -Id $team.Id
-Restart-App
+Restart-App "start-server-gone"
 Shot "6-server-gone"
 Check "without the team server it shows this computer" ((Page "location.origin") -eq "http://127.0.0.1:28417")
 Check "storage is kept" ((Page "localStorage.getItem('smoke')") -eq "kept")
 Stop-Process -Id $app.Id
+Check "every start goes straight to the editor $($flashes -join ', ')" ($flashes.Count -eq 0)
