@@ -17,7 +17,8 @@ Add-Type -Namespace Smoke -Name User -MemberDefinition @"
 [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string type, string title);
 "@
 # Films the screen while the app starts: keeps each picture that differs from the one before,
-# and measures how much of the area below the strip is pure black or pure white.
+# and measures how much of the area below the strip is pure black, and for how long it is
+# mostly pure white. Windows can show a new window white for a moment before its first frame.
 Add-Type -TypeDefinition @"
 using System; using System.Diagnostics; using System.IO; using System.Runtime.InteropServices;
 public static class Film {
@@ -29,10 +30,10 @@ public static class Film {
   [DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr dc, IntPtr item);
   [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr item);
   [DllImport("gdi32.dll")] static extern bool BitBlt(IntPtr to, int x, int y, int width, int height, IntPtr from, int fromX, int fromY, uint how);
-  public static double Black, White; public static int Frames;
+  public static double Black; public static long White; public static int Frames;
 
   public static void Record(int milliseconds, int width, int height, string folder) {
-    Black = White = 0; Frames = 0;
+    Black = 0; White = 0; Frames = 0; long whiteSince = -1;
     Directory.CreateDirectory(folder);
     // A 32-bit picture, rows from the bottom up, as a .bmp file holds it.
     byte[] info = new byte[40];
@@ -53,7 +54,9 @@ public static class Film {
         look = unchecked(look * 31 + color);
       }
       double b = (double)black / all, w = (double)white / all;
-      Black = Math.Max(Black, b); White = Math.Max(White, w); Frames++;
+      Black = Math.Max(Black, b); Frames++;
+      if (w <= 0.5) whiteSince = -1; else if (whiteSince < 0) whiteSince = at;
+      if (whiteSince >= 0) White = Math.Max(White, clock.ElapsedMilliseconds - whiteSince);
       if (look != last && kept < 40) {
         last = look; kept++;
         byte[] data = new byte[pixels.Length * 4]; Buffer.BlockCopy(pixels, 0, data, 0, data.Length);
@@ -78,9 +81,9 @@ function Start-App($film) {
     $picture.Dispose()
     Remove-Item $bmp.FullName
   }
-  Write-Host "$film`: $([Film]::Frames) pictures, at most $([math]::Round([Film]::Black * 100))% black and $([math]::Round([Film]::White * 100))% white"
+  Write-Host "$film`: $([Film]::Frames) pictures, at most $([math]::Round([Film]::Black * 100))% black, white for at most $([Film]::White) ms"
   if ([Film]::Black -gt 0.05) { $script:flashes += "$film shows black" }
-  if ([Film]::White -gt 0.5) { $script:flashes += "$film shows an empty white page" }
+  if ([Film]::White -gt 250) { $script:flashes += "$film shows an empty white page" }
 }
 $flashes = @()
 
