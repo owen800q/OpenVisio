@@ -4,6 +4,13 @@
 param([Parameter(Mandatory)][string[]]$Path)
 $ErrorActionPreference = "Stop"
 $tool = "$env:ProgramFiles\Windows Defender\MpCmdRun.exe"
+# Test machines come with the cloud check and real-time protection turned off by policy.
+$policies = "HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender"
+if (Test-Path $policies) {
+  Get-ChildItem $policies -Recurse | Out-Host
+  Get-ItemProperty $policies | Out-Host
+  Remove-Item $policies -Recurse
+}
 Set-Service WinDefend -StartupType Automatic -ErrorAction SilentlyContinue
 Start-Service WinDefend -ErrorAction SilentlyContinue
 Set-MpPreference -MAPSReporting Advanced -SubmitSamplesConsent NeverSend -CloudBlockLevel High -CloudExtendedTimeout 50 -DisableRealtimeMonitoring $false -DisableIOAVProtection $false -DisableBlockAtFirstSeen $false -PUAProtection Enabled
@@ -14,8 +21,9 @@ foreach ($kind in "ExclusionPath", "ExclusionProcess", "ExclusionExtension") {
 }
 & $tool -SignatureUpdate | Out-Host
 & $tool -ValidateMapsConnection | Out-Host
+$cloud = $LASTEXITCODE -eq 0
 $status = Get-MpComputerStatus
-Write-Host "engine $($status.AMEngineVersion), definitions $($status.AntivirusSignatureVersion) from $($status.AntivirusSignatureLastUpdated), real-time $($status.RealTimeProtectionEnabled)"
+Write-Host "engine $($status.AMEngineVersion), definitions $($status.AntivirusSignatureVersion) from $($status.AntivirusSignatureLastUpdated), real-time $($status.RealTimeProtectionEnabled), cloud check $cloud, preference $((Get-MpPreference).MAPSReporting), mode $($status.AMRunningMode)"
 
 # Proves that a scan here can find something: the industry's harmless test file.
 $probe = Join-Path $env:RUNNER_TEMP "probe.txt"
@@ -36,5 +44,5 @@ foreach ($file in $Path) {
 }
 Get-MpThreat | Where-Object ThreatName -notlike "*EICAR*" | Format-List ThreatName, SeverityID, Resources | Out-Host
 if ($bad) { throw "Defender flags: $($bad -join ', ')" }
-Write-Host "Defender finds nothing."
+Write-Host "Defender finds nothing$(if (-not $cloud) { ', but its cloud check could not be used here' })."
 exit 0
