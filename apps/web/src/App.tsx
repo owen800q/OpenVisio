@@ -126,7 +126,7 @@ export function App() {
   const [rightTab, setRightTab] = useState<"shape" | "comments" | "ai">("shape");
   const [aiSettings, setAiSettings] = useState<AiSettings>(loadSettings);
   // AI stays hidden until the server says this computer may use it, so it never flashes up for others.
-  const [serverAi, setServerAi] = useState<ServerAi>({ allowed: false, relay: false, hasKey: false, model: null });
+  const [serverAi, setServerAi] = useState<ServerAi>({ allowed: false, relay: false, forward: false, hasKey: false, model: null });
   const aiAllowed = serverAi.allowed;
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [showPins, setShowPins] = useState(true);

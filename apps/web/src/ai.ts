@@ -3,7 +3,8 @@
  *
  * The settings, including the API key, are kept in this browser's local
  * storage. Requests go from the browser straight to the endpoint, or through
- * the OpenVisio server's relay when the person turns that on.
+ * the OpenVisio server's relay when the person turns that on. In the desktop
+ * app they go through the app, because most endpoints refuse browsers.
  */
 
 export interface AiSettings {
@@ -94,18 +95,24 @@ export interface ServerAi {
   /** False when the server limits AI to other client addresses; the app then hides AI. */
   allowed: boolean;
   relay: boolean;
+  /** The desktop app: it sends requests to whichever endpoint is set up. */
+  forward: boolean;
   hasKey: boolean;
   model: string | null;
 }
 
+/** Set once the server says it is the desktop app's own. */
+let forwards = false;
+
 export async function fetchServerAi(): Promise<ServerAi> {
   // Served without an OpenVisio server (or by an older one): nothing limits AI.
-  const none: ServerAi = { allowed: true, relay: false, hasKey: false, model: null };
+  const none: ServerAi = { allowed: true, relay: false, forward: false, hasKey: false, model: null };
   try {
     const response = await fetch("./api/ai", { headers: { Accept: "application/json" } });
     if (!response.ok || !(response.headers.get("content-type") ?? "").includes("json")) return none;
     const data = (await response.json()) as Partial<ServerAi>;
-    return { allowed: data.allowed !== false, relay: data.relay === true, hasKey: data.hasKey === true, model: typeof data.model === "string" ? data.model : null };
+    forwards = data.forward === true;
+    return { allowed: data.allowed !== false, relay: data.relay === true, forward: forwards, hasKey: data.hasKey === true, model: typeof data.model === "string" ? data.model : null };
   } catch {
     return none;
   }
@@ -127,8 +134,15 @@ function refusesImages(messages: ChatMessage[], status: number, text: string): b
 
 export class AiError extends Error {}
 
-function endpoint(settings: AiSettings, path: string): string {
-  return settings.useRelay ? `./api/ai${path}` : `${settings.baseUrl.trim().replace(/\/+$/, "")}${path}`;
+async function request(settings: AiSettings, path: string, init: RequestInit = {}): Promise<Response> {
+  if (settings.useRelay) return fetch(`./api/ai${path}`, { ...init, headers: headers(settings) });
+  const url = `${settings.baseUrl.trim().replace(/\/+$/, "")}${path}`;
+  if (!forwards) return fetch(url, { ...init, headers: headers(settings) });
+  // A header takes plain ASCII only; URL writes any other character that way.
+  const response = await fetch("./api/ai/forward", { ...init, headers: { ...headers(settings), "X-AI-Endpoint": new URL(url).href } });
+  if (!response.headers.has("X-Forward-Failed")) return response;
+  const data = (await response.json().catch(() => null)) as { error?: { message?: string } } | null;
+  throw new AiError(data?.error?.message ?? "The endpoint could not be reached.");
 }
 
 function headers(settings: AiSettings): Record<string, string> {
@@ -181,7 +195,7 @@ function acceptKey(settings: AiSettings): string {
 /** Send a chat and return the assistant's text. */
 export async function chat(settings: AiSettings, messages: ChatMessage[], signal?: AbortSignal, maxTokens = settings.maxTokens): Promise<ChatAnswer> {
   const send = (body: Record<string, unknown>) =>
-    fetch(endpoint(settings, "/chat/completions"), { method: "POST", headers: headers(settings), body: JSON.stringify(body), signal: signal ?? null });
+    request(settings, "/chat/completions", { method: "POST", body: JSON.stringify(body), signal: signal ?? null });
   const wantJson = settings.jsonMode !== false;
   const key = acceptKey(settings);
   let accepts: Accepts = accepted.get(key) ?? { json: true, tokens: "max_tokens", temperature: true };
@@ -213,10 +227,13 @@ export async function chat(settings: AiSettings, messages: ChatMessage[], signal
     if (response.ok) accepted.set(key, accepts);
   } catch (e) {
     if (e instanceof DOMException && e.name === "AbortError") throw new AiError("Stopped.");
+    if (e instanceof AiError) throw e;
     throw new AiError(
       settings.useRelay
         ? "The OpenVisio server's relay could not be reached."
-        : "The endpoint could not be reached. Check the address. If it is right, the service may not accept calls from a browser (CORS); ask whoever runs OpenVisio to turn on the server relay.",
+        : forwards
+          ? "The endpoint could not be reached. Check the address."
+          : "The endpoint could not be reached. Check the address. If it is right, the service may not accept calls from a browser (CORS); ask whoever runs OpenVisio to turn on the server relay.",
     );
   }
   if (!response.ok) {
@@ -252,8 +269,8 @@ export async function chat(settings: AiSettings, messages: ChatMessage[], signal
 /** Names of the models the endpoint lists, when it supports listing. */
 export async function listModels(settings: AiSettings): Promise<string[]> {
   if (settings.useRelay) return [];
-  const response = await fetch(endpoint(settings, "/models"), { headers: headers(settings) }).catch(() => {
-    throw new AiError("The endpoint could not be reached.");
+  const response = await request(settings, "/models").catch((e: unknown) => {
+    throw e instanceof AiError ? e : new AiError("The endpoint could not be reached.");
   });
   if (!response.ok) throw new AiError(await errorText(response));
   const data = (await response.json().catch(() => ({}))) as { data?: { id?: unknown }[] };
