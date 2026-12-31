@@ -50,8 +50,6 @@ pub struct Desk {
     /// The page has drawn itself. Until then its view stays out of sight, because
     /// an empty one shows as a black or white area.
     shown: bool,
-    /// Opening takes long enough to say so.
-    slow: bool,
     /// What the window shows; a team server when `team` is true.
     target: Target,
     team: bool,
@@ -92,7 +90,6 @@ impl Desk {
             size: (0.0, 0.0),
             web: None,
             shown: false,
-            slow: false,
             target: this_computer(),
             team: false,
             dialog: None,
@@ -139,7 +136,6 @@ impl Desk {
 
     /// Opens the team server used last time, or this computer's drawings if it is out of reach.
     fn start(&mut self) {
-        self.later(Duration::from_secs(3), |s, _| s.slow = true);
         let saved = self.prefs.get::<String>(SERVER_KEY).and_then(|text| address::parse(&text).ok());
         let (Some(target), Some(app)) = (saved, self.app.clone()) else {
             self.attach(100);
@@ -333,7 +329,7 @@ fn main() {
         min_size: Some((800.0, 520.0)),
         scenes: &[
             ("editor", |s| s.shown = true),
-            ("opening", |s| s.slow = true),
+            ("opening", |_| {}),
             ("team", |s| {
                 s.target = address::parse("visio-server:8080").unwrap();
                 s.team = true;

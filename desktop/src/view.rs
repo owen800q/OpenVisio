@@ -126,10 +126,11 @@ fn page(s: &Desk) -> El {
     }
 }
 
-/// Says what the window is waiting for, when that takes long.
+/// Says what the window is waiting for. It is there from the first frame on, because the
+/// window cannot draw while the system sets up the web view, which takes long the first time.
 fn opening(s: &Desk) -> Option<El> {
     let t = tok::theme(false);
-    (s.slow && !s.shown).then(|| {
+    (!s.shown).then(|| {
         col().key("opening").absolute(0.0, 0.0).w_full().h_full().center().child(text("Opening OpenVisio…").role("status").font(type_::BODY).color(t.text_secondary))
     })
 }
