@@ -1,16 +1,10 @@
 # Has Microsoft Defender check files the way it checks a download on someone's computer: newest
-# definitions, cloud check on, and the files marked as coming from the internet. Fails if it
-# finds anything, or if Defender cannot run. Meant for a throwaway machine.
+# definitions, and the files marked as coming from the internet. Fails if it finds anything, or
+# if Defender cannot run. GitHub's machines cannot use Defender's cloud check, which can still
+# block a new, unsigned program on someone's computer. Meant for a throwaway machine.
 param([Parameter(Mandatory)][string[]]$Path)
 $ErrorActionPreference = "Stop"
 $tool = "$env:ProgramFiles\Windows Defender\MpCmdRun.exe"
-# Test machines come with the cloud check and real-time protection turned off by policy.
-$policies = "HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender"
-if (Test-Path $policies) {
-  Get-ChildItem $policies -Recurse | Out-Host
-  Get-ItemProperty $policies | Out-Host
-  Remove-Item $policies -Recurse
-}
 Set-Service WinDefend -StartupType Automatic -ErrorAction SilentlyContinue
 Start-Service WinDefend -ErrorAction SilentlyContinue
 Set-MpPreference -MAPSReporting Advanced -SubmitSamplesConsent NeverSend -CloudBlockLevel High -CloudExtendedTimeout 50 -DisableRealtimeMonitoring $false -DisableIOAVProtection $false -DisableBlockAtFirstSeen $false -PUAProtection Enabled
