@@ -5,6 +5,8 @@ use rune::{Color, Cx, El, Tx, col, el, row, spacer, text, text_input};
 
 use crate::{Desk, address};
 
+/// The editor page's own background, so nothing flashes when the page appears.
+pub const PAGE: u32 = 0xe7ecf0;
 /// Height of the strip above the editor.
 pub const STRIP: f32 = 34.0;
 /// On macOS the strip is also the title bar, so it leaves room for the window's three buttons.
@@ -109,6 +111,29 @@ fn dialog(s: &Desk) -> Option<El> {
     Some(col().key("server-layer").absolute(0.0, 0.0).w_full().h_full().center().child(card))
 }
 
+/// The web view's place. The view has to be in the window, and somewhere in sight, to load
+/// and draw its page. So until the page has drawn itself, it has its full size but only one
+/// pixel of it shows.
+fn page(s: &Desk) -> El {
+    let frame = el().absolute(0.0, 0.0).clip_rounded(0.0);
+    let web = el().native_view(&s.slot);
+    if s.shown {
+        frame.key("page").w_full().h_full().child(web.key("web").w_full().h_full())
+    } else {
+        // Rune animates a change of size. A new key makes this a new element, which has its size at once.
+        let (w, h) = s.size;
+        frame.key("page-waiting").size(1.0, 1.0).child(web.key(format!("web-{w}x{h}")).absolute(0.0, 0.0).size(w, h))
+    }
+}
+
+/// Says what the window is waiting for, when that takes long.
+fn opening(s: &Desk) -> Option<El> {
+    let t = tok::theme(false);
+    (s.slow && !s.shown).then(|| {
+        col().key("opening").absolute(0.0, 0.0).w_full().h_full().center().child(text("Opening OpenVisio…").role("status").font(type_::BODY).color(t.text_secondary))
+    })
+}
+
 pub fn view(s: &Desk, _: &mut Cx<Desk>) -> El {
     let t = tok::theme(false);
     let editor = match &s.failure {
@@ -123,8 +148,10 @@ pub fn view(s: &Desk, _: &mut Cx<Desk>) -> El {
             .w_full()
             .grow(1.0)
             .min_h(0.0)
-            .native_view(&s.slot)
-            .on_layout(|s: &mut Desk, [_, _, w, h]| s.resized((w, h))),
+            .fill(Color::srgb(PAGE))
+            .on_layout(|s: &mut Desk, [_, _, w, h]| s.resized((w, h)))
+            .child(page(s))
+            .children(opening(s)),
     };
     let window = col().w_full().h_full().fill(t.bg).child(strip(s)).child(editor);
     match dialog(s) {

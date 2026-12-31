@@ -5,15 +5,25 @@ use std::sync::{Arc, Mutex};
 
 use rune::{AppHandle, NativeView};
 use wry::dpi::{LogicalPosition, LogicalSize};
-use wry::{NewWindowResponse, Rect, WebContext, WebView, WebViewBuilder};
+use wry::{NewWindowResponse, PageLoadEvent, Rect, WebContext, WebView, WebViewBuilder};
 
 use crate::Desk;
 use crate::address;
 
-/// Gives the page a way to hand over a finished file, so saving asks where to put it.
+/// What the page sends once it has drawn itself.
+pub const DRAWN: &str = "drawn";
+
+/// Gives the page a way to hand over a finished file, so saving asks where to put it,
+/// and reports the page's first picture. A page that is not the editor has no `#root`.
 const BRIDGE: &str = "window.openvisioDesktop = {
   save(name, data) { window.ipc.postMessage(JSON.stringify({ name, data })); }
-};";
+};
+(function wait() {
+  const root = document.getElementById('root');
+  const drawn = root ? root.childElementCount > 0 : document.readyState === 'complete';
+  if (!drawn) return requestAnimationFrame(wait);
+  requestAnimationFrame(() => requestAnimationFrame(() => window.ipc.postMessage('drawn')));
+})();";
 
 pub struct Web {
     view: WebView,
@@ -46,11 +56,13 @@ impl Web {
     pub fn open(slot: &NativeView, size: (f32, f32), server: &str, page: &str, app: AppHandle<Desk>) -> Result<Self, String> {
         let allowed = Arc::new(Mutex::new(server.to_string()));
         let mut context = WebContext::new(storage());
-        let (stay, elsewhere, popup, files) = (allowed.clone(), app.clone(), app.clone(), app);
+        let (stay, elsewhere, popup, loaded, files) = (allowed.clone(), app.clone(), app.clone(), app.clone(), app);
+        let [_, red, green, blue] = crate::view::PAGE.to_be_bytes();
         let sender = allowed.clone();
         let view = WebViewBuilder::new_with_web_context(&mut context)
             .with_url(page)
             .with_bounds(rect(size))
+            .with_background_color((red, green, blue, 255))
             .with_focused(true)
             .with_clipboard(true)
             .with_accept_first_mouse(true)
@@ -66,12 +78,17 @@ impl Web {
                 open_outside(&popup, link);
                 NewWindowResponse::Deny
             })
+            .with_on_page_load_handler(move |event, _| {
+                if matches!(event, PageLoadEvent::Finished) {
+                    loaded.update(|s: &mut Desk, _| s.loaded());
+                }
+            })
             .with_ipc_handler(move |request| {
                 if !address::stays_on(&sender.lock().unwrap(), &request.uri().to_string()) {
                     return;
                 }
                 let message = request.into_body();
-                files.update(move |s: &mut Desk, tx| s.save(&message, tx));
+                files.update(move |s: &mut Desk, tx| s.receive(&message, tx));
             })
             .build_as_child(slot)
             .map_err(|error| error.to_string())?;

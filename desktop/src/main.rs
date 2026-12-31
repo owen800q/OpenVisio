@@ -47,6 +47,11 @@ pub struct Desk {
     slot: NativeView,
     size: (f32, f32),
     web: Option<Web>,
+    /// The page has drawn itself. Until then its view stays out of sight, because
+    /// an empty one shows as a black or white area.
+    shown: bool,
+    /// Opening takes long enough to say so.
+    slow: bool,
     /// What the window shows; a team server when `team` is true.
     target: Target,
     team: bool,
@@ -86,6 +91,8 @@ impl Desk {
             slot: NativeView::new(),
             size: (0.0, 0.0),
             web: None,
+            shown: false,
+            slow: false,
             target: this_computer(),
             team: false,
             dialog: None,
@@ -121,13 +128,18 @@ impl Desk {
             return;
         }
         match Web::open(&self.slot, self.size, &self.target.server, &self.target.page, app) {
-            Ok(web) => self.web = Some(web),
+            Ok(web) => {
+                self.web = Some(web);
+                // If the page never reports, show whatever it has.
+                self.later(Duration::from_secs(15), |s, _| s.shown = true);
+            }
             Err(error) => self.failure = Some(error),
         }
     }
 
     /// Opens the team server used last time, or this computer's drawings if it is out of reach.
     fn start(&mut self) {
+        self.later(Duration::from_secs(3), |s, _| s.slow = true);
         let saved = self.prefs.get::<String>(SERVER_KEY).and_then(|text| address::parse(&text).ok());
         let (Some(target), Some(app)) = (saved, self.app.clone()) else {
             self.attach(100);
@@ -236,8 +248,24 @@ impl Desk {
         });
     }
 
+    /// The page loaded. One that cannot report its first picture, such as an error page, gets a moment to draw.
+    pub fn loaded(&mut self) {
+        if !self.shown {
+            self.later(Duration::from_millis(1500), |s, _| s.shown = true);
+        }
+    }
+
+    /// The page sent something: a file to save, or word that it has drawn itself.
+    pub fn receive(&mut self, message: &str, tx: &mut Tx) {
+        if message == web::DRAWN {
+            self.shown = true;
+        } else {
+            self.save(message, tx);
+        }
+    }
+
     /// The page made a file: ask where to put it.
-    pub fn save(&mut self, message: &str, tx: &mut Tx) {
+    fn save(&mut self, message: &str, tx: &mut Tx) {
         let file = serde_json::from_str::<SavedFile>(message).ok();
         let bytes = file.as_ref().and_then(|f| base64::engine::general_purpose::STANDARD.decode(&f.data).ok());
         let (Some(file), Some(bytes)) = (file, bytes) else {
@@ -304,7 +332,8 @@ fn main() {
     let spec = AppSpec::<Desk> {
         min_size: Some((800.0, 520.0)),
         scenes: &[
-            ("editor", |_| {}),
+            ("editor", |s| s.shown = true),
+            ("opening", |s| s.slow = true),
             ("team", |s| {
                 s.target = address::parse("visio-server:8080").unwrap();
                 s.team = true;
@@ -350,8 +379,30 @@ mod tests {
 
     fn window() -> Runtime<Desk> {
         let mut rt = Runtime::new(Desk::new(Prefs::memory(), None), view::view, (1200.0, 800.0), Env::default());
-        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt.state.shown = true;
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
         rt
+    }
+
+    #[test]
+    fn the_page_stays_out_of_sight_until_it_has_drawn_itself() {
+        let mut rt = Runtime::new(Desk::new(Prefs::memory(), None), view::view, (1200.0, 800.0), Env::default());
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+        // It already has its full size, so it draws itself for the window it will fill.
+        let full = [0.0, view::STRIP, 1200.0, 800.0 - view::STRIP];
+        let views = rt.native_views();
+        assert_eq!(views[0].rect, full);
+        assert_eq!(views[0].clip, Some([0.0, view::STRIP, 1.0, 1.0]));
+
+        rt.state.shown = true;
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        let views = rt.native_views();
+        assert_eq!((views[0].rect, views[0].clip), (full, None));
     }
 
     fn press(rt: &mut Runtime<Desk>, key: &str) {
