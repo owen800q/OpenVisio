@@ -48,6 +48,9 @@ jobs:
     name: Windows
     needs: check
     runs-on: windows-latest
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -62,6 +65,16 @@ jobs:
         working-directory: desktop
       - name: Use the app
         run: ./desktop/scripts/smoke-windows.ps1 -Exe desktop/target/release/openvisio-desktop.exe -Shots shots
+      - name: Film the version before this change, to compare
+        if: always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          Get-Process openvisio-desktop -ErrorAction SilentlyContinue | Stop-Process
+          gh run download 52890812279 -n OpenVisio-windows-x64 -D before
+          Expand-Archive before/OpenVisio-windows-x64.zip before
+          ./desktop/scripts/smoke-windows.ps1 -Exe before/OpenVisio/OpenVisio.exe -Shots shots/before
       - uses: actions/upload-artifact@v4
         if: always()
         with:

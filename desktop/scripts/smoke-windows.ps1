@@ -18,33 +18,52 @@ Add-Type -Namespace Smoke -Name User -MemberDefinition @"
 "@
 # Films the screen while the app starts: keeps each picture that differs from the one before,
 # and measures how much of the area below the strip is pure black or pure white.
-Add-Type -ReferencedAssemblies System.Drawing, System.Drawing.Common, System.Drawing.Primitives, System.Windows.Forms, System.Collections, System.Console, System.Runtime.Extensions -TypeDefinition @"
-using System; using System.Diagnostics; using System.Drawing; using System.IO;
+Add-Type -TypeDefinition @"
+using System; using System.Diagnostics; using System.IO; using System.Runtime.InteropServices;
 public static class Film {
+  [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr window);
+  [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr window, IntPtr dc);
+  [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleDC(IntPtr dc);
+  [DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr dc);
+  [DllImport("gdi32.dll")] static extern IntPtr CreateDIBSection(IntPtr dc, byte[] info, uint usage, out IntPtr bits, IntPtr section, uint offset);
+  [DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr dc, IntPtr item);
+  [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr item);
+  [DllImport("gdi32.dll")] static extern bool BitBlt(IntPtr to, int x, int y, int width, int height, IntPtr from, int fromX, int fromY, uint how);
   public static double Black, White; public static int Frames;
+
   public static void Record(int milliseconds, int width, int height, string folder) {
     Black = White = 0; Frames = 0;
     Directory.CreateDirectory(folder);
-    var clock = Stopwatch.StartNew(); string last = ""; int kept = 0;
-    using (var picture = new Bitmap(width, height)) using (var screen = Graphics.FromImage(picture)) {
-      while (clock.ElapsedMilliseconds < milliseconds) {
-        long at = clock.ElapsedMilliseconds;
-        screen.CopyFromScreen(0, 0, 0, 0, picture.Size);
-        int black = 0, white = 0, all = 0; var look = new System.Text.StringBuilder();
-        for (int y = 80; y < height - 60; y += 16) for (int x = 8; x < width - 8; x += 16) {
-          int color = picture.GetPixel(x, y).ToArgb() & 0xffffff; all++;
-          if (color == 0) black++; else if (color == 0xffffff) white++;
-          look.Append(color.ToString("x6"));
+    // A 32-bit picture, rows from the bottom up, as a .bmp file holds it.
+    byte[] info = new byte[40];
+    BitConverter.GetBytes(40).CopyTo(info, 0); BitConverter.GetBytes(width).CopyTo(info, 4); BitConverter.GetBytes(height).CopyTo(info, 8);
+    info[12] = 1; info[14] = 32;
+    int[] pixels = new int[width * height];
+    IntPtr screen = GetDC(IntPtr.Zero), memory = CreateCompatibleDC(screen), bits;
+    IntPtr picture = CreateDIBSection(screen, info, 0, out bits, IntPtr.Zero, 0), before = SelectObject(memory, picture);
+    Stopwatch clock = Stopwatch.StartNew(); long last = -1; int kept = 0;
+    while (clock.ElapsedMilliseconds < milliseconds) {
+      long at = clock.ElapsedMilliseconds;
+      BitBlt(memory, 0, 0, width, height, screen, 0, 0, 0x00CC0020);
+      Marshal.Copy(bits, pixels, 0, pixels.Length);
+      int black = 0, white = 0, all = 0; long look = 17;
+      for (int y = 80; y < height - 60; y += 16) for (int x = 8; x < width - 8; x += 16) {
+        int color = pixels[(height - 1 - y) * width + x] & 0xffffff; all++;
+        if (color == 0) black++; else if (color == 0xffffff) white++;
+        look = unchecked(look * 31 + color);
+      }
+      double b = (double)black / all, w = (double)white / all;
+      Black = Math.Max(Black, b); White = Math.Max(White, w); Frames++;
+      if (look != last && kept < 40) {
+        last = look; kept++;
+        byte[] data = new byte[pixels.Length * 4]; Buffer.BlockCopy(pixels, 0, data, 0, data.Length);
+        using (BinaryWriter file = new BinaryWriter(File.Create(Path.Combine(folder, at.ToString("00000") + ".bmp")))) {
+          file.Write((byte)'B'); file.Write((byte)'M'); file.Write(54 + data.Length); file.Write(0); file.Write(54); file.Write(info); file.Write(data);
         }
-        double b = (double)black / all, w = (double)white / all;
-        Black = Math.Max(Black, b); White = Math.Max(White, w); Frames++;
-        if (look.ToString() != last && kept < 40) {
-          last = look.ToString(); kept++;
-          picture.Save(Path.Combine(folder, at.ToString("00000") + ".png"));
-          Console.WriteLine("  {0} ms: {1:P0} black, {2:P0} white", at, b, w);
-        }
+        Console.WriteLine("  {0} ms: {1:P0} black, {2:P0} white", at, b, w);
       }
     }
+    SelectObject(memory, before); DeleteObject(picture); DeleteDC(memory); ReleaseDC(IntPtr.Zero, screen);
   }
 }
 "@
@@ -53,6 +72,12 @@ function Start-App($film) {
   $script:app = Start-Process $Exe -PassThru
   $area = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
   [Film]::Record(8000, $area.Width, $area.Height, (Join-Path $Shots $film))
+  foreach ($bmp in Get-ChildItem (Join-Path $Shots $film) -Filter *.bmp) {
+    $picture = [System.Drawing.Image]::FromFile($bmp.FullName)
+    $picture.Save([System.IO.Path]::ChangeExtension($bmp.FullName, ".png"), [System.Drawing.Imaging.ImageFormat]::Png)
+    $picture.Dispose()
+    Remove-Item $bmp.FullName
+  }
   Write-Host "$film`: $([Film]::Frames) pictures, at most $([math]::Round([Film]::Black * 100))% black and $([math]::Round([Film]::White * 100))% white"
   if ([Film]::Black -gt 0.05) { $script:flashes += "$film shows black" }
   if ([Film]::White -gt 0.5) { $script:flashes += "$film shows an empty white page" }
